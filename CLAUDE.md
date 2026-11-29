@@ -69,3 +69,11 @@ dotnet publish AnSAM/AnSAM.csproj -c Release -r win-x64 --self-contained true -p
 - **UI / Runtime**: Avalonia 12, .NET 10, Native AOT (`PublishAot=true`)
 - **Minimum OS**: Windows 10 version 2004 (10.0.19041.0)
 - **Architecture**: x64 only (Steam client is 64-bit)
+
+## Python 環境規範
+
+- 本機系統全域 Python 已移除，所有 Python 環境統一由 `uv` 管理（預設使用 Python 3.12）。
+- 執行腳本請一律使用 `uv run python <script.py>`，或透過 `uv run --with <pkg> python <script.py>` 載入臨時依賴。
+- 專案依賴請使用 `uv add <package>` 或 `uv sync` 管理。
+- 禁止直接呼叫全域 `python`、`python3` 或 `pip` 指令。
+- 本專案目前沒有 Python 依賴；一次性腳本請使用 `uv run --no-project`，不要為此在 repo 中建立 `pyproject.toml` 或 `.venv`。
