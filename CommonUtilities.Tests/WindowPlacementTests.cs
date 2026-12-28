@@ -177,5 +177,44 @@ namespace CommonUtilities.Tests
             Assert.Equal(0, x);
             Assert.Equal(0, y);
         }
+
+        // ── Choosing what to persist ─────────────────────────────────────────────
+
+        [Fact]
+        public void SelectForSave_Normal_UsesLiveGeometry()
+        {
+            Assert.Equal(
+                new WindowPlacementRecord(400, 300, 1100, 700, false),
+                WindowPlacement.SelectForSave((400, 300, 1100, 700), true, (10, 20), 1000, 600, false));
+        }
+
+        [Fact]
+        public void SelectForSave_Maximized_UsesTrackedNormalRect()
+        {
+            Assert.Equal(
+                new WindowPlacementRecord(10, 20, 1000, 600, true),
+                WindowPlacement.SelectForSave((-8, -8, 1920, 1040), false, (10, 20), 1000, 600, true));
+        }
+
+        [Fact]
+        public void SelectForSave_MaximizedBeforeAnyMove_FallsBackToLivePosition()
+        {
+            Assert.Equal(
+                new WindowPlacementRecord(-8, -8, 1000, 600, true),
+                WindowPlacement.SelectForSave((-8, -8, 1920, 1040), false, null, 1000, 600, true));
+        }
+
+        /// <summary>
+        /// A closed window reports position 0,0. That must never replace a real position.
+        /// </summary>
+        [Fact]
+        public void SelectForSave_NativeWindowGone_NeverInventsAPosition()
+        {
+            Assert.Equal(
+                new WindowPlacementRecord(400, 300, 1100, 700, false),
+                WindowPlacement.SelectForSave(null, true, (400, 300), 1100, 700, false));
+            Assert.Null(WindowPlacement.SelectForSave(null, true, null, 1100, 700, false));
+            Assert.Null(WindowPlacement.SelectForSave(null, false, null, 1100, 700, true));
+        }
     }
 }

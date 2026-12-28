@@ -36,6 +36,13 @@ public class SteamLanguageResolverTests
     [InlineData("zh-TW", "tchinese")]
     [InlineData("zh-HK", "tchinese")]
     [InlineData("zh", "tchinese")]
+    [InlineData("zh-MO", "tchinese")]
+    [InlineData("zh-Hant-TW", "tchinese")]
+    [InlineData("zh-SG", "schinese")]
+    [InlineData("zh-Hans", "schinese")]
+    [InlineData("zh-Hans-CN", "schinese")]
+    [InlineData("es-ES", "spanish")]
+    [InlineData("es-MX", "latam")]
     public void GetSteamLanguage_ReturnsExpectedLanguage(string cultureName, string expected)
     {
         var culture = new CultureInfo(cultureName);

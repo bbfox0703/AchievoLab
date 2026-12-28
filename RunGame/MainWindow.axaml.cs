@@ -138,11 +138,6 @@ namespace RunGame
             if (AppLogger.IsDebugMode)
             {
                 DebugModeLabel.Text = "DEBUG MODE";
-                ClearLogButton.IsVisible = true;
-            }
-            else
-            {
-                ClearLogButton.IsVisible = false;
             }
 
             AppLogger.LogDebug($"RunGame started for game {gameId} in {(AppLogger.IsDebugMode ? "DEBUG" : "RELEASE")} mode");
@@ -2018,13 +2013,6 @@ namespace RunGame
             {
                 AppLogger.LogDebug($"Error testing game ownership: {ex.Message}");
             }
-        }
-
-        private void OnClearLog(object sender, RoutedEventArgs e)
-        {
-            AppLogger.ClearLog();
-            AppLogger.LogDebug("Debug log cleared by user");
-            StatusLabel.Text = "Debug log cleared";
         }
 
         private async Task LoadAchievementIconsAsync()

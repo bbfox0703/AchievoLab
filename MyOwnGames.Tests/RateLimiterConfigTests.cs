@@ -99,4 +99,36 @@ public class RateLimiterConfigTests
         Assert.Equal(6.5, options.SteamJitterMinSeconds);
         Assert.Equal(8, options.SteamJitterMaxSeconds);
     }
+
+    /// <summary>
+    /// The template replaces a missing or broken appsettings.json. It once carried a section with
+    /// other key names, which left the user nothing that worked to edit.
+    /// </summary>
+    [Fact]
+    public void DefaultTemplateHasEveryRateLimiterSettingAtItsCodeDefault()
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(CommonUtilities.DefaultConfigurations.MyOwnGames));
+        var config = new ConfigurationBuilder().AddJsonStream(stream).Build();
+
+        var top = Assert.Single(config.GetChildren());
+        Assert.Equal("RateLimiter", top.Key);
+
+        var defaults = new RateLimiterOptions();
+        foreach (var property in typeof(RateLimiterOptions).GetProperties())
+        {
+            var text = top[property.Name];
+            Assert.NotNull(text);
+            Assert.Equal(
+                Convert.ToDouble(property.GetValue(defaults), CultureInfo.InvariantCulture),
+                double.Parse(text!, NumberStyles.Float, CultureInfo.InvariantCulture));
+        }
+    }
+
+    [Fact]
+    public void DefaultTemplateMatchesTheShippedFile()
+    {
+        var shipped = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "shipped-appsettings.json"));
+
+        Assert.Equal(CommonUtilities.DefaultConfigurations.MyOwnGames, shipped, ignoreLineEndingDifferences: true);
+    }
 }

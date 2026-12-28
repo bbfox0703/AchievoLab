@@ -44,10 +44,13 @@ namespace CommonUtilities
             return culture.Name switch
             {
                 "zh-TW" or "zh-HK" => "tchinese",
-                "zh-CN" => "schinese",
+                var name when name.StartsWith("zh-Hans", StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith("zh-CN", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("zh-SG", StringComparison.OrdinalIgnoreCase) => "schinese",
                 var name when name.StartsWith("zh", StringComparison.OrdinalIgnoreCase) => "tchinese",
                 "pt-BR" => "brazilian",
-                var name when name.StartsWith("es", StringComparison.OrdinalIgnoreCase) && name != "es" && name != "es-ES" => "latam",
+                var name when name.StartsWith("es", StringComparison.OrdinalIgnoreCase) && name != "es"
+                    && !name.StartsWith("es-ES", StringComparison.OrdinalIgnoreCase) => "latam",
                 _ => culture.TwoLetterISOLanguageName switch
                 {
                     "ar" => "arabic",

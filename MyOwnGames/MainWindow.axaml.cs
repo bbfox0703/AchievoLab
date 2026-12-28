@@ -25,7 +25,6 @@ namespace MyOwnGames
         private List<GameEntry> AllGameItems { get; } = new();
         private readonly SharedImageService _imageService;
         private readonly GameDataService _dataService = new();
-        private readonly Action<string> _logHandler;
         private SteamApiService? _steamService;
         private bool _isShuttingDown = false;
         private CancellationTokenSource? _cancellationTokenSource;
@@ -158,8 +157,6 @@ namespace MyOwnGames
             {
                 LanguageComboBox.SelectedItem = defaultItem;
             }
-
-            _logHandler = msg => { };
 
             // Subscribe to image download completion events
             _imageService.ImageDownloadCompleted += OnImageDownloadCompleted;
@@ -1100,8 +1097,6 @@ namespace MyOwnGames
             // window's Closing already saved it). Keeps placement memory as robust as
             // the game-data save this shutdown path already guarantees.
             _placementManager?.SavePlacement();
-
-            AppLogger.OnLog -= _logHandler;
 
             _cancellationTokenSource?.Cancel();
 

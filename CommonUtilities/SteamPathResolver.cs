@@ -14,53 +14,47 @@ namespace CommonUtilities
     public static partial class SteamPathResolver
     {
         /// <summary>
-        /// Gets the Steam installation path from the Windows registry.
-        /// Checks HKLM (64-bit and 32-bit views) and HKCU for the InstallPath value.
+        /// Gets the Steam installation path from the Windows registry: the installer's machine-wide
+        /// InstallPath, or else the per-user SteamPath that Steam maintains itself.
         /// </summary>
         /// <returns>The Steam installation path, or null if not found.</returns>
-        public static string? GetSteamInstallPath()
-        {
-            const string subKey = @"Software\Valve\Steam";
+        public static string? GetSteamInstallPath() => ResolveInstallPath(ReadSteamRegistryValue);
 
+        /// <summary>
+        /// The lookup order behind <see cref="GetSteamInstallPath"/>, with the registry passed in so
+        /// it can be tested on any machine.
+        /// </summary>
+        internal static string? ResolveInstallPath(Func<RegistryHive, RegistryView, string, string?> readValue)
+        {
             // Check HKLM 64-bit and 32-bit (WOW6432Node) views
             foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
             {
-                try
+                var path = readValue(RegistryHive.LocalMachine, view, "InstallPath");
+                if (!string.IsNullOrEmpty(path))
                 {
-                    using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
-                    using var key = baseKey.OpenSubKey(subKey);
-                    var path = key?.GetValue("InstallPath") as string;
-                    if (!string.IsNullOrEmpty(path))
-                    {
-                        return path;
-                    }
-                }
-                catch
-                {
-                    // Continue to next registry view
+                    return path;
                 }
             }
 
-            // Fall back to HKCU
-            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            // HKCU has no InstallPath and is not split into views. SteamPath uses forward slashes,
+            // which AddDllDirectory rejects.
+            var userPath = readValue(RegistryHive.CurrentUser, RegistryView.Registry64, "SteamPath");
+            return string.IsNullOrEmpty(userPath) ? null : Path.GetFullPath(userPath);
+        }
+
+        private static string? ReadSteamRegistryValue(RegistryHive hive, RegistryView view, string valueName)
+        {
+            try
             {
-                try
-                {
-                    using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view);
-                    using var key = baseKey.OpenSubKey(subKey);
-                    var path = key?.GetValue("InstallPath") as string;
-                    if (!string.IsNullOrEmpty(path))
-                    {
-                        return path;
-                    }
-                }
-                catch
-                {
-                    // Continue to next registry view
-                }
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var key = baseKey.OpenSubKey(@"Software\Valve\Steam");
+                return key?.GetValue(valueName) as string;
             }
-
-            return null;
+            catch
+            {
+                // Unreadable counts as absent, so the next location is tried.
+                return null;
+            }
         }
 
         /// <summary>
@@ -131,13 +125,7 @@ namespace CommonUtilities
         private static partial class Native
         {
             [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-            internal static partial IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
-
-            [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
             internal static partial IntPtr AddDllDirectory(string lpPathName);
-
-            internal const uint LoadLibrarySearchDefaultDirs = 0x00001000;
-            internal const uint LoadLibrarySearchUserDirs = 0x00000400;
         }
     }
 }

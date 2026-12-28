@@ -18,7 +18,6 @@ namespace RunGame
         {
             AvaloniaXamlLoader.Load(this);
             ApplicationInitializationHelper.InitializeLogging("RunGame");
-            ApplicationInitializationHelper.EnsureConfigurationFile("RunGame", DefaultConfigurations.RunGame);
             ExceptionHandlingHelper.RegisterGlobalExceptionHandlers();
         }
 

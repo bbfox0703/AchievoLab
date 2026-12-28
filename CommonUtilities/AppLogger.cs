@@ -1,6 +1,5 @@
 using System;
 using Serilog;
-using Serilog.Core;
 
 namespace CommonUtilities
 {
@@ -130,22 +129,6 @@ namespace CommonUtilities
         }
 
         /// <summary>
-        /// Event that can be subscribed to for log messages
-        /// Note: This is provided for compatibility with old DebugLogger.OnLog event
-        /// Consider using Serilog sinks instead for more flexibility
-        /// </summary>
-        public static event Action<string>? OnLog;
-
-        /// <summary>
-        /// Internal method to trigger OnLog event
-        /// Can be used with a custom Serilog sink if needed
-        /// </summary>
-        internal static void TriggerOnLog(string message)
-        {
-            OnLog?.Invoke(message);
-        }
-
-        /// <summary>
         /// Gets whether debug mode is enabled
         /// </summary>
         public static bool IsDebugMode
@@ -157,30 +140,6 @@ namespace CommonUtilities
 #else
                 return false;
 #endif
-            }
-        }
-
-        /// <summary>
-        /// Clears the log file (for compatibility with old DebugLogger)
-        /// Note: With Serilog, this is a no-op as logs are managed by file sinks
-        /// </summary>
-        public static void ClearLog()
-        {
-            // For Serilog, clearing logs would require closing file handles
-            // and deleting files, which is complex and not recommended
-            // This method is kept for compatibility but does nothing
-            _logger?.Information("ClearLog called (no-op with Serilog)");
-        }
-
-        /// <summary>
-        /// Flushes any buffered log messages
-        /// Should be called before application exit
-        /// </summary>
-        public static void Flush()
-        {
-            if (_logger is Logger logger)
-            {
-                logger.Dispose();
             }
         }
     }

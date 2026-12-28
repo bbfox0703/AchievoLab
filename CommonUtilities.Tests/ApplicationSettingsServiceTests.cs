@@ -102,6 +102,119 @@ namespace CommonUtilities.Tests
             }
         }
 
+        // An absolute path replaces the %LOCALAPPDATA% prefix in Path.Combine, so these run in %TEMP%.
+        private static string TempAppFolder() => Path.Combine(Path.GetTempPath(), IsolatedAppName());
+
+        private static ApplicationSettingsService ServiceIn(string folder, Action? retryDelay = null)
+        {
+            var service = new ApplicationSettingsService { RetryDelay = retryDelay ?? (() => { }) };
+            service.Initialize(folder);
+            return service;
+        }
+
+        [Fact]
+        public void FailedSave_ReturnsFalse_AndIsWrittenByTheNextSave()
+        {
+            var folder = TempAppFolder();
+            try
+            {
+                var service = ServiceIn(folder);
+                Assert.True(service.TrySetString("First", "1"));
+                Assert.True(service.TrySetString("Drop", "x"));
+
+                // Readable, but not replaceable while this handle is open.
+                using (new FileStream(Path.Combine(folder, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    Assert.False(service.TrySetString("Second", "2"));
+                    Assert.False(service.TryRemove("Drop"));
+                }
+
+                Assert.True(service.TrySetString("Third", "3"));
+
+                var reader = ServiceIn(folder);
+                Assert.True(reader.TryGetString("First", out _));
+                Assert.True(reader.TryGetString("Second", out var second));
+                Assert.Equal("2", second);
+                Assert.False(reader.ContainsKey("Drop"));
+            }
+            finally
+            {
+                TryDelete(folder);
+            }
+        }
+
+        [Fact]
+        public void Save_RetriesWhileASiblingIsReadingTheFile()
+        {
+            var folder = TempAppFolder();
+            try
+            {
+                FileStream? sibling = null;
+                var service = ServiceIn(folder, () => sibling?.Dispose());
+                Assert.True(service.TrySetString("Key", "old"));
+
+                sibling = new FileStream(Path.Combine(folder, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
+                Assert.True(service.TrySetString("Key", "new"));
+
+                Assert.True(ServiceIn(folder).TryGetString("Key", out var value));
+                Assert.Equal("new", value);
+            }
+            finally
+            {
+                TryDelete(folder);
+            }
+        }
+
+        /// <summary>
+        /// A momentary read failure must not make a long-running instance write its startup
+        /// snapshot over keys a sibling has saved since.
+        /// </summary>
+        [Fact]
+        public void Save_WhenTheRereadIsBrieflyBlocked_KeepsSiblingKeys()
+        {
+            var folder = TempAppFolder();
+            try
+            {
+                FileStream? blocker = null;
+                var stale = ServiceIn(folder, () => blocker?.Dispose());
+                Assert.True(ServiceIn(folder).TrySetString("Window.RunGame", "sibling"));
+
+                blocker = new FileStream(Path.Combine(folder, "settings.json"), FileMode.Open, FileAccess.Read, FileShare.None);
+                Assert.True(stale.TrySetString("AppTheme", "Dark"));
+
+                var reader = ServiceIn(folder);
+                Assert.True(reader.TryGetString("Window.RunGame", out var sibling));
+                Assert.Equal("sibling", sibling);
+                Assert.True(reader.TryGetString("AppTheme", out _));
+            }
+            finally
+            {
+                TryDelete(folder);
+            }
+        }
+
+        [Fact]
+        public void Save_OverCorruptFile_WritesTheInMemoryCopy()
+        {
+            var folder = TempAppFolder();
+            try
+            {
+                var service = ServiceIn(folder);
+                Assert.True(service.TrySetString("Kept", "1"));
+                File.WriteAllText(Path.Combine(folder, "settings.json"), "{ \"Kept\": ");
+
+                Assert.True(service.TrySetString("Added", "2"));
+
+                var reader = ServiceIn(folder);
+                Assert.True(reader.ContainsKey("Kept"));
+                Assert.True(reader.ContainsKey("Added"));
+            }
+            finally
+            {
+                TryDelete(folder);
+            }
+        }
+
         private static void TryDelete(string folder)
         {
             try

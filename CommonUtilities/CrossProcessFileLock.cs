@@ -23,6 +23,7 @@ namespace CommonUtilities
     public class CrossProcessFileLock : IDisposable
     {
         private const int RetryDelayMs = 50;
+        private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
         private readonly string _lockFilePath;
         private FileStream? _lockFileStream;
@@ -77,12 +78,17 @@ namespace CommonUtilities
             }
         }
 
+        private static long GetDeadline(TimeSpan maxWait) =>
+            maxWait == Timeout.InfiniteTimeSpan
+                ? long.MaxValue
+                : Environment.TickCount64 + (long)maxWait.TotalMilliseconds;
+
         /// <summary>
         /// Acquires the cross-process lock with optional timeout.
         /// </summary>
-        /// <param name="timeout">Maximum time to wait for the lock. Use TimeSpan.Zero for immediate return, or Timeout.InfiniteTimeSpan to wait indefinitely.</param>
+        /// <param name="timeout">Maximum time to wait for the lock (30 seconds when null). Use TimeSpan.Zero for a single attempt, or Timeout.InfiniteTimeSpan to wait indefinitely.</param>
         /// <returns>True if lock was acquired, false if timeout occurred.</returns>
-        public bool TryAcquire(TimeSpan timeout = default)
+        public bool TryAcquire(TimeSpan? timeout = null)
         {
             if (_disposed)
                 throw new ObjectDisposedException(nameof(CrossProcessFileLock));
@@ -90,10 +96,8 @@ namespace CommonUtilities
             if (_lockFileStream != null)
                 return true; // Already held by this instance.
 
-            if (timeout == default)
-                timeout = TimeSpan.FromSeconds(30); // Default 30 second timeout
-
-            var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+            var maxWait = timeout ?? DefaultTimeout;
+            var deadline = GetDeadline(maxWait);
 
             while (true)
             {
@@ -105,9 +109,9 @@ namespace CommonUtilities
 
                 if (Environment.TickCount64 >= deadline)
                 {
-                    if (timeout.TotalMilliseconds > 500)
+                    if (maxWait.TotalMilliseconds > 500)
                     {
-                        AppLogger.LogDebug($"Failed to acquire lock on {_lockFilePath} within {timeout.TotalSeconds}s timeout");
+                        AppLogger.LogDebug($"Failed to acquire lock on {_lockFilePath} within {maxWait.TotalSeconds}s timeout");
                     }
                     return false;
                 }
@@ -119,7 +123,10 @@ namespace CommonUtilities
         /// <summary>
         /// Asynchronously acquires the cross-process lock with optional timeout.
         /// </summary>
-        public async Task<bool> TryAcquireAsync(TimeSpan timeout = default, CancellationToken cancellationToken = default)
+        /// <param name="timeout">Maximum time to wait for the lock (30 seconds when null). Use TimeSpan.Zero for a single attempt, or Timeout.InfiniteTimeSpan to wait indefinitely.</param>
+        /// <param name="cancellationToken">Stops waiting; the method then returns false.</param>
+        /// <returns>True if lock was acquired, false if timeout or cancellation occurred.</returns>
+        public async Task<bool> TryAcquireAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default)
         {
             if (_disposed)
                 throw new ObjectDisposedException(nameof(CrossProcessFileLock));
@@ -127,12 +134,12 @@ namespace CommonUtilities
             if (_lockFileStream != null)
                 return true; // Already held by this instance.
 
-            if (timeout == default)
-                timeout = TimeSpan.FromSeconds(30);
+            var maxWait = timeout ?? DefaultTimeout;
 
             try
             {
-                var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+                var started = Environment.TickCount64;
+                var deadline = GetDeadline(maxWait);
                 var loggedWarning = false;
 
                 while (true)
@@ -148,12 +155,12 @@ namespace CommonUtilities
                     var remaining = deadline - Environment.TickCount64;
                     if (remaining <= 0)
                     {
-                        AppLogger.LogDebug($"Failed to acquire lock on {_lockFilePath} after {timeout.TotalSeconds}s timeout");
+                        AppLogger.LogDebug($"Failed to acquire lock on {_lockFilePath} after {maxWait.TotalSeconds}s timeout");
                         return false;
                     }
 
                     // Log warning only once after 5 seconds of waiting
-                    if (!loggedWarning && (timeout.TotalMilliseconds - remaining) > 5000)
+                    if (!loggedWarning && Environment.TickCount64 - started > 5000)
                     {
                         AppLogger.LogDebug($"Still waiting for lock on {_lockFilePath}");
                         loggedWarning = true;
@@ -262,7 +269,7 @@ namespace CommonUtilities
         /// Acquires the lock and returns a handle that automatically releases it when disposed.
         /// Use with 'using' statement for automatic release.
         /// </summary>
-        public static CrossProcessFileLockHandle AcquireHandle(this CrossProcessFileLock fileLock, TimeSpan timeout = default)
+        public static CrossProcessFileLockHandle AcquireHandle(this CrossProcessFileLock fileLock, TimeSpan? timeout = null)
         {
             bool acquired = fileLock.TryAcquire(timeout);
             return new CrossProcessFileLockHandle(fileLock, acquired);
@@ -272,7 +279,7 @@ namespace CommonUtilities
         /// Asynchronously acquires the lock and returns a handle that automatically releases it when disposed.
         /// Use with 'await using' statement for automatic release.
         /// </summary>
-        public static async Task<CrossProcessFileLockHandle> AcquireHandleAsync(this CrossProcessFileLock fileLock, TimeSpan timeout = default, CancellationToken cancellationToken = default)
+        public static async Task<CrossProcessFileLockHandle> AcquireHandleAsync(this CrossProcessFileLock fileLock, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
         {
             bool acquired = await fileLock.TryAcquireAsync(timeout, cancellationToken);
             return new CrossProcessFileLockHandle(fileLock, acquired);
