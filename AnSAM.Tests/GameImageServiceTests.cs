@@ -1,74 +1,105 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Xml.Linq;
 using CommonUtilities;
 using Xunit;
 
-public class GameImageServiceTests
+public class GameImageServiceTests : IDisposable
 {
-    [Fact(Skip = "Environment dependent")]
-    public async Task InvalidCachedImage_RemovedAndFailureRecorded()
+    private const int AppId = 12345;
+    private static readonly byte[] PngBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+    private readonly ImageFailureTrackingService _tracker;
+    private readonly FakeSteamHandler _steam = new();
+    private readonly SharedImageService _service;
+
+    public GameImageServiceTests()
     {
-        var setupTracker = new ImageFailureTrackingService();
-        var appId = int.MaxValue;
-        setupTracker.RemoveFailedRecord(appId, "english");
-        var oldTime = DateTime.Now.AddDays(-1);
-        setupTracker.RecordFailedDownload(appId, "english", failedAt: oldTime);
-
-        var service = new SharedImageService(new HttpClient(), disposeHttpClient: true);
-        var cacheField = typeof(SharedImageService).GetField("_imageCache", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        var dict = (Dictionary<string, string>)cacheField!.GetValue(service)!;
-        var cacheKey = $"{appId}_english";
-        var invalidPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".bin");
-        File.WriteAllText(invalidPath, "not an image");
-        dict[cacheKey] = invalidPath;
-
-        await service.GetGameImageAsync(appId);
-
-        Assert.False(File.Exists(invalidPath));
-        Assert.False(dict.ContainsKey(cacheKey));
-
-        var verifyTracker = new ImageFailureTrackingService();
-        var doc = XDocument.Load(verifyTracker.GetXmlFilePath());
-        var gameElement = doc.Root?.Elements("Game")
-            .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId);
-        var lastFailedStr = gameElement?
-            .Elements("Language")
-            .FirstOrDefault(l => l.Attribute("Code")?.Value == "english")?
-            .Attribute("LastFailed")?.Value;
-
-        Assert.False(string.IsNullOrEmpty(lastFailedStr));
-        var lastFailed = DateTime.Parse(lastFailedStr!);
-        Assert.True(lastFailed > oldTime);
-
-        verifyTracker.RemoveFailedRecord(appId, "english");
-        service.Dispose();
+        _tracker = new ImageFailureTrackingService(Path.Combine(_tempDir, "log"));
+        var client = new HttpClient(_steam);
+        var cache = new GameImageCache(Path.Combine(_tempDir, "ImageCache"), _tracker, baseDomainDelay: TimeSpan.Zero, jitterSeconds: 0, httpClient: client);
+        _service = new SharedImageService(client, cache, disposeHttpClient: true, storeApiThrottle: new StoreApiThrottle(TimeSpan.Zero));
     }
 
-    [Fact(Skip = "Flaky with .NET 10 - event timing for failed network requests changed")]
+    public void Dispose()
+    {
+        _service.Dispose();
+        try { Directory.Delete(_tempDir, true); }
+        catch
+        {
+            // Ignore cleanup failures in test teardown
+        }
+    }
+
+    [Fact]
+    public async Task InvalidCachedImage_RemovedAndFailureRecorded()
+    {
+        var oldTime = DateTime.UtcNow.AddDays(-1);
+        _tracker.RecordFailedDownload(AppId, "english", failedAt: oldTime);
+
+        var cacheField = typeof(SharedImageService).GetField("_imageCache", BindingFlags.NonPublic | BindingFlags.Instance);
+        var memoryCache = (ConcurrentDictionary<string, string>)cacheField!.GetValue(_service)!;
+        var cacheKey = $"{AppId}_english";
+        var invalidPath = Path.Combine(_tempDir, "invalid.bin");
+        File.WriteAllText(invalidPath, "not an image");
+        memoryCache[cacheKey] = invalidPath;
+
+        await _service.GetGameImageAsync(AppId, "english"); // the replacement cannot be downloaded either
+
+        Assert.False(File.Exists(invalidPath));
+        Assert.False(memoryCache.ContainsKey(cacheKey));
+
+        var record = Assert.Single(_tracker.GetFailedRecords());
+        Assert.Equal((AppId, "english"), (record.AppId, record.Language));
+        Assert.True(record.LastFailed > oldTime.AddHours(1));
+    }
+
+    [Fact]
     public async Task ImageDownloadCompleted_FiresAgain_AfterLanguageChange()
     {
-        var appId = int.MaxValue - 1;
-        var cleanupTracker = new ImageFailureTrackingService();
-        cleanupTracker.RemoveFailedRecord(appId, "english");
-        cleanupTracker.RemoveFailedRecord(appId, "german");
+        _steam.ImagesAvailable = true;
+        var paths = new List<string?>();
+        _service.ImageDownloadCompleted += (_, path) => paths.Add(path);
 
-        var service = new SharedImageService(new HttpClient(), disposeHttpClient: true);
-        int eventCount = 0;
-        service.ImageDownloadCompleted += (_, _) => eventCount++;
+        await _service.GetGameImageAsync(AppId); // initial download in english
+        await _service.GetGameImageAsync(AppId); // already announced
+        await _service.SetLanguage("german");
+        await _service.GetGameImageAsync(AppId); // download after language switch
+        await _service.SetLanguage("english");
+        await _service.GetGameImageAsync(AppId); // cached, but announced again for the new language
 
-        await service.GetGameImageAsync(appId); // initial download in english
-        await service.SetLanguage("german");
-        await service.GetGameImageAsync(appId); // download after language switch
+        Assert.Equal(new[] { "english", "german", "english" }, paths.Select(path => Path.GetFileName(Path.GetDirectoryName(path))));
+    }
 
-        Assert.Equal(2, eventCount);
+    private sealed class FakeSteamHandler : HttpMessageHandler
+    {
+        public bool ImagesAvailable { get; set; }
 
-        cleanupTracker.RemoveFailedRecord(appId, "english");
-        cleanupTracker.RemoveFailedRecord(appId, "german");
-        service.Dispose();
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host == "store.steampowered.com")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"{AppId}\":{{\"success\":false}}}}")
+                });
+            }
+
+            return Task.FromResult(ImagesAvailable
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(PngBytes) { Headers = { ContentType = new MediaTypeHeaderValue("image/png") } }
+                }
+                : new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
     }
 }

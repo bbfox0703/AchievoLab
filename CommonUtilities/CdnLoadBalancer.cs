@@ -164,6 +164,12 @@ namespace CommonUtilities
         }
 
         /// <summary>
+        /// Check whether a CDN is currently blocked
+        /// </summary>
+        public bool IsBlocked(string domain) =>
+            _blockedUntil.TryGetValue(domain, out var blockedTime) && DateTime.UtcNow < blockedTime;
+
+        /// <summary>
         /// Record a successful download
         /// </summary>
         public void RecordSuccess(string domain)

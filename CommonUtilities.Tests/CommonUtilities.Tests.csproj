@@ -31,6 +31,10 @@
     </AssemblyAttribute>
   </ItemGroup>
   <ItemGroup>
+    <!-- The placeholder the image service returns when nothing could be loaded -->
+    <None Include="../AnSAM/Assets/no_icon.png" Link="Assets/no_icon.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../CommonUtilities/CommonUtilities.csproj" />
   </ItemGroup>
 </Project>

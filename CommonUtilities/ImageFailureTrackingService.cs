@@ -10,7 +10,7 @@ namespace CommonUtilities
     /// <summary>
     /// Unified image failure tracking service that manages both general and language-specific image download failures.
     /// Uses exponential backoff strategy: 5min ??10min ??20min ??40min ??80min ??160min ??320min ??640min ??1280min ??2560min ??5120min ??10240min ??20480min (max)
-    /// Replaces both steam_games_failed.xml and manages games_image_failed_log.xml
+    /// Manages games_image_failed_log.xml
     /// </summary>
     public class ImageFailureTrackingService
     {
@@ -383,6 +383,10 @@ namespace CommonUtilities
         /// <summary>
         /// Cleans up old failed records (older than 30 days)
         /// </summary>
+        /// <remarks>
+        /// The back-off never exceeds about 14 days, so every removed record was already due for a retry.
+        /// Waits for the cross-process lock, so call it from a background thread.
+        /// </remarks>
         public void CleanupOldRecords()
         {
             WithWriteLock(nameof(CleanupOldRecords), () =>
@@ -449,48 +453,6 @@ namespace CommonUtilities
                     AppLogger.LogDebug($"Error cleaning up old image failure records: {ex.Message}");
                 }
             });
-        }
-
-        /// <summary>
-        /// Migrates old steam_games_failed.xml records to the new unified system
-        /// </summary>
-        public void MigrateOldFailedRecords()
-        {
-            var oldFilePath = Path.Combine(Path.GetDirectoryName(_xmlFilePath) ?? "", "steam_games_failed.xml");
-            
-            if (!File.Exists(oldFilePath))
-                return;
-
-            try
-            {
-                var oldDoc = XDocument.Load(oldFilePath);
-                var migratedCount = 0;
-
-                foreach (var gameElement in oldDoc.Root?.Elements("Game") ?? Enumerable.Empty<XElement>())
-                {
-                    var appId = (int?)gameElement.Attribute("AppId");
-                    var gameName = gameElement.Attribute("GameName")?.Value;
-                    var lastFailedStr = gameElement.Attribute("LastFailed")?.Value;
-
-                    if (appId.HasValue && DateTime.TryParse(lastFailedStr, out var lastFailed))
-                    {
-                        // Migrate as English (default) language record using original timestamp
-                        RecordFailedDownload(appId.Value, "english", gameName, lastFailed);
-                        migratedCount++;
-                    }
-                }
-
-                if (migratedCount > 0)
-                {
-                    // Backup the old file before deleting
-                    File.Move(oldFilePath, oldFilePath + ".migrated", true);
-                    AppLogger.LogDebug($"Migrated {migratedCount} records from old steam_games_failed.xml");
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error migrating old failed records: {ex.Message}");
-            }
         }
 
         /// <summary>

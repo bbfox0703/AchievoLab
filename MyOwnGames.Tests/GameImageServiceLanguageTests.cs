@@ -26,13 +26,13 @@ public class GameImageServiceLanguageTests : IDisposable
 
         _imageHandler = new FakeImageHandler();
         var cacheClient = new HttpClient(_imageHandler);
-        _cache = new GameImageCache(_tempDir, new ImageFailureTrackingService(_tempDir), httpClient: cacheClient, disposeHttpClient: true);
+        _cache = new GameImageCache(_tempDir, new ImageFailureTrackingService(_tempDir), baseDomainDelay: TimeSpan.Zero, jitterSeconds: 0, httpClient: cacheClient, disposeHttpClient: true);
 
         var storeClient = new HttpClient(new FakeStoreApiHandler());
-        _service = new SharedImageService(storeClient, _cache, disposeHttpClient: true);
+        _service = new SharedImageService(storeClient, _cache, disposeHttpClient: true, storeApiThrottle: new StoreApiThrottle(TimeSpan.Zero));
     }
 
-    [Fact(Skip = "Flaky with configurable rate limiter")]
+    [Fact]
     public async Task RedownloadsImage_WhenLanguageChanges_FiresEventWithNewLanguagePath()
     {
         var appId = 12345;
@@ -46,11 +46,11 @@ public class GameImageServiceLanguageTests : IDisposable
         Assert.Contains("https://example.com/header.jpg?l=english", _imageHandler.RequestedUrls);
         Assert.DoesNotContain(_imageHandler.RequestedUrls, url => url.Contains("header_english"));
 
-        // Remove the english cache to force a redownload for the next language
+        // Remove the english cache so the next language cannot fall back to it
         Directory.Delete(Path.Combine(_tempDir, "english"), true);
 
         await _service.SetLanguage("german");
-        var secondPath = await _service.GetGameImageAsync(appId); // force redownload with english fallback
+        var secondPath = await _service.GetGameImageAsync(appId); // downloads the german image
 
         Assert.NotNull(secondPath);
         Assert.Contains(Path.Combine(_tempDir, "german"), secondPath!);
@@ -115,8 +115,7 @@ public class GameImageServiceLanguageTests : IDisposable
         {
             var url = request.RequestUri!.AbsoluteUri;
             RequestedUrls.Add(url);
-            if (url.Contains("header_german") || url.Contains("logo_german") ||
-                url.Contains("header_tchinese") || url.Contains("logo_tchinese") ||
+            if (url.Contains("header_tchinese") || url.Contains("logo_tchinese") ||
                 url.Contains("header_english") || url.Contains("logo_english"))
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
@@ -141,23 +140,19 @@ public class GameImageServiceLanguageTests : IDisposable
         // Use current timestamp so the image is considered fresh
         File.SetLastWriteTimeUtc(englishPath, DateTime.UtcNow);
 
-        // Test the cache directly without going through SharedImageService
-        // to avoid complex state interactions
-        var urls = new[]
-        {
-            "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/12345/header_tchinese.jpg",
-            "https://cdn.steamstatic.com/steam/apps/12345/header_tchinese.jpg"
-        };
-
         // Request tchinese image - should fall back to English cache
-        var result = await _cache.GetImagePathAsync(appId.ToString(), urls, "tchinese", appId);
+        var result = await _service.GetGameImageAsync(appId, "tchinese");
 
-        Assert.NotNull(result?.Path);
+        // The localized URLs were tried first
+        Assert.NotEmpty(_imageHandler.RequestedUrls);
+        Assert.All(_imageHandler.RequestedUrls, url => Assert.Contains("header_tchinese", url));
+
+        Assert.NotNull(result);
         // Image should be in english directory (fallback from cache)
-        Assert.True(result!.Value.Path.StartsWith(englishDir),
-            $"Image path {result.Value.Path} should be in english directory as fallback");
+        Assert.True(result!.StartsWith(englishDir),
+            $"Image path {result} should be in english directory as fallback");
 
-        var copiedBytes = await File.ReadAllBytesAsync(result.Value.Path);
+        var copiedBytes = await File.ReadAllBytesAsync(result);
         var originalBytes = await File.ReadAllBytesAsync(englishPath);
         Assert.Equal(originalBytes, copiedBytes);
     }
