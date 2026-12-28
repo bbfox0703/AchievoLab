@@ -1,7 +1,9 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,10 +21,15 @@ namespace CommonUtilities
     /// This service implements a three-layer caching strategy:
     /// <list type="number">
     /// <item>In-memory cache for immediate access to recently used images</item>
-    /// <item>Disk cache with 30-day TTL and MIME validation</item>
+    /// <item>Disk cache with MIME validation</item>
     /// <item>Language-specific cache folders with English fallback support</item>
     /// </list>
     /// Features language switching with non-blocking downloads, preventing UI freezes during rapid language changes.
+    /// <para>
+    /// A language folder holds whatever the Store serves for that language. For a game without localized
+    /// art that is the English image, stored again under the requested language: it is the right image to
+    /// show, and caching it avoids asking the Store again on every start.
+    /// </para>
     /// </remarks>
     public class SharedImageService : IDisposable
     {
@@ -30,10 +37,9 @@ namespace CommonUtilities
         private readonly GameImageCache _cache;
         private readonly bool _disposeHttpClient;
         private readonly ConcurrentDictionary<string, string> _imageCache = new();
-        private readonly ConcurrentDictionary<string, Task<string?>> _pendingRequests = new();
+        private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _pendingRequests = new();
         private readonly HashSet<string> _completedEvents = new();
         private readonly object _eventLock = new();
-        private readonly object _ctsLock = new();
         private CancellationTokenSource _cts = new();
         private string _currentLanguage = "english";
         private int _requestCount = 0;
@@ -46,6 +52,12 @@ namespace CommonUtilities
 
         // CDN load balancer for intelligent CDN selection
         private readonly CdnLoadBalancer _cdnLoadBalancer;
+        private static readonly TimeSpan MinCdnBlock = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan MaxCdnBlock = TimeSpan.FromHours(1);
+
+        private readonly StoreApiThrottle _storeApiThrottle;
+
+        private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789abcdefABCDEF");
 
         private static readonly JsonSerializerOptions JsonOptions =
             new() { TypeInfoResolver = StoreApiJsonContext.Default };
@@ -65,8 +77,10 @@ namespace CommonUtilities
         /// <param name="httpClient">The HTTP client to use for downloading images. Should be a shared singleton for connection pooling.</param>
         /// <param name="cache">Optional custom cache implementation. If null, creates default cache in %LOCALAPPDATA%/AchievoLab/ImageCache.</param>
         /// <param name="disposeHttpClient">Whether to dispose the HTTP client when this service is disposed. Set to true if passing a dedicated client.</param>
-        public SharedImageService(HttpClient httpClient, GameImageCache? cache = null, bool disposeHttpClient = false)
+        /// <param name="storeApiThrottle">Throttle for Steam Store lookups. If null, uses the process-wide <see cref="StoreApiThrottle.Shared"/>.</param>
+        public SharedImageService(HttpClient httpClient, GameImageCache? cache = null, bool disposeHttpClient = false, StoreApiThrottle? storeApiThrottle = null)
         {
+            _storeApiThrottle = storeApiThrottle ?? StoreApiThrottle.Shared;
             _httpClient = httpClient;
             _disposeHttpClient = disposeHttpClient;
             _cdnLoadBalancer = new CdnLoadBalancer(maxConcurrentPerDomain: 4);
@@ -98,15 +112,13 @@ namespace CommonUtilities
             {
                 AppLogger.LogDebug($"Switching language from {_currentLanguage} to {language}. Pending requests: {_pendingRequests.Count}");
 
-                // Cancel ongoing operations FIRST and keep _cts pointing at the cancelled
-                // instance until pending requests settle. This is load-bearing: catch paths
-                // such as the "if (!_cts.IsCancellationRequested) RecordFailedDownload(...)"
-                // check at line ~430 must observe a cancelled _cts to skip recording a failure.
+                // Cancel ongoing operations FIRST and keep _cts pointing at the cancelled instance
+                // until pending requests settle, so nothing new starts before the caches are cleared.
                 _cts.Cancel();
 
                 // CRITICAL: Wait for all pending requests to actually finish or be cancelled
                 // before clearing caches to prevent race conditions
-                var pending = _pendingRequests.Values.ToArray();
+                var pending = _pendingRequests.Values.Select(request => request.Value).ToArray();
                 if (pending.Length > 0)
                 {
                     AppLogger.LogDebug($"Waiting for {pending.Length} pending downloads to complete or cancel...");
@@ -175,7 +187,7 @@ namespace CommonUtilities
             var staleKeys = new List<string>();
             foreach (var kvp in _pendingRequests)
             {
-                if (kvp.Value.IsCompleted || kvp.Value.IsCanceled || kvp.Value.IsFaulted)
+                if (kvp.Value.IsValueCreated && kvp.Value.Value.IsCompleted)
                 {
                     staleKeys.Add(kvp.Key);
                 }
@@ -190,34 +202,6 @@ namespace CommonUtilities
             {
                 AppLogger.LogDebug($"Cleaned up {staleKeys.Count} stale pending requests. Remaining: {_pendingRequests.Count}");
             }
-        }
-
-        /// <summary>
-        /// Cancels all pending downloads without clearing caches.
-        /// </summary>
-        /// <remarks>
-        /// Designed for rapid scrolling/viewport changes where downloads for off-screen items should be cancelled.
-        /// Unlike <see cref="SetLanguage"/>, this preserves in-memory and disk caches for fast re-display.
-        /// A new CancellationTokenSource is created for subsequent downloads.
-        /// </remarks>
-        public void CancelPendingDownloads()
-        {
-            var pendingCount = _pendingRequests.Count;
-            if (pendingCount == 0)
-                return;
-
-            AppLogger.LogDebug($"Cancelling {pendingCount} pending downloads due to rapid viewport change");
-
-            // Cancel first, then swap. Catch paths in GetGameImageInternalAsync rely on
-            // _cts.IsCancellationRequested being true to skip recording a failure during
-            // cancellation. Old CTS is NOT disposed: GC collects after pending tasks finish.
-            _cts.Cancel();
-            _cts = new CancellationTokenSource();
-
-            // Clean up cancelled tasks from pending dictionary
-            CleanupStaleRequests();
-
-            AppLogger.LogDebug($"Pending downloads cancelled. Remaining: {_pendingRequests.Count}");
         }
 
         /// <summary>
@@ -263,12 +247,10 @@ namespace CommonUtilities
         /// <para>This method implements an intelligent multi-step caching and download strategy:</para>
         /// <list type="number">
         /// <item>Checks in-memory cache for instant access</item>
-        /// <item>Checks disk cache with freshness validation</item>
-        /// <item>For non-English languages, checks English cache as potential fallback</item>
-        /// <item>Skips download if recently failed (7-day failure tracking)</item>
+        /// <item>Checks disk cache</item>
+        /// <item>Skips download if recently failed (exponential back-off per app and language)</item>
         /// <item>Attempts language-specific download from multiple CDNs</item>
-        /// <item>Falls back to English download if language-specific fails</item>
-        /// <item>Uses expired cache if all downloads fail</item>
+        /// <item>Falls back to the cached or downloaded English image if language-specific fails</item>
         /// <item>Returns hardcoded fallback icon as last resort</item>
         /// </list>
         /// <para>
@@ -288,8 +270,11 @@ namespace CommonUtilities
                 CleanupStaleRequests();
             }
 
+            // Captured once: SetLanguage replaces _cts, and a request that outlives the switch must
+            // still see that it was cancelled instead of recording a failed download.
+            var token = _cts.Token;
+
             language ??= _currentLanguage;
-            var originalLanguage = language;
             var cacheKey = $"{appId}_{language}";
 
             // Prevent queue overflow - if too many pending requests, try English fallback first
@@ -311,38 +296,24 @@ namespace CommonUtilities
                 return GetFallbackImagePath();
             }
 
-            // Check if there's already a request in progress for this image
-            if (_pendingRequests.TryGetValue(cacheKey, out var existingTask))
-            {
-                try
-                {
-                    return await existingTask.ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (_cts.IsCancellationRequested)
-                {
-                    AppLogger.LogDebug($"Image request for {appId} cancelled");
-                    return GetFallbackImagePath();
-                }
-            }
-
-            // Start a new request
-            var requestTask = GetGameImageInternalAsync(appId, language, originalLanguage, cacheKey);
-            _pendingRequests.TryAdd(cacheKey, requestTask);
+            // Join the request already in progress for this image, or start one. Lazy keeps two
+            // callers racing here from both starting a download.
+            var request = _pendingRequests.GetOrAdd(cacheKey, _ => new Lazy<Task<string?>>(
+                () => Task.Run(() => GetGameImageInternalAsync(appId, language, cacheKey, token))));
 
             try
             {
-                var result = await requestTask.ConfigureAwait(false);
-                return result;
+                return await request.Value.ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 AppLogger.LogDebug($"Image request for {appId} cancelled");
                 return GetFallbackImagePath();
             }
             finally
             {
-                // Always remove from pending requests when done
-                _pendingRequests.TryRemove(cacheKey, out _);
+                // Remove only this request: a newer one may already be registered under the key.
+                _pendingRequests.TryRemove(new KeyValuePair<string, Lazy<Task<string?>>>(cacheKey, request));
             }
         }
 
@@ -351,14 +322,13 @@ namespace CommonUtilities
         /// </summary>
         /// <param name="appId">The Steam application ID.</param>
         /// <param name="language">The requested language code.</param>
-        /// <param name="originalLanguage">The original requested language (preserved for logging).</param>
         /// <param name="cacheKey">The cache key in format "appId_language".</param>
+        /// <param name="token">The token this request was started with.</param>
         /// <returns>The path to the image file, or null if all retrieval attempts fail.</returns>
         /// <remarks>
-        /// This method implements the core 8-step retrieval strategy described in <see cref="GetGameImageAsync"/>.
-        /// It respects failure tracking (7-day cooldown) and uses expired cache as fallback when fresh downloads fail.
+        /// This method implements the retrieval strategy described in <see cref="GetGameImageAsync"/>.
         /// </remarks>
-        private async Task<string?> GetGameImageInternalAsync(int appId, string language, string originalLanguage, string cacheKey)
+        private async Task<string?> GetGameImageInternalAsync(int appId, string language, string cacheKey, CancellationToken token)
         {
             // Check in-memory cache first
             if (_imageCache.TryGetValue(cacheKey, out var cached))
@@ -385,212 +355,95 @@ namespace CommonUtilities
                 }
             }
 
-            // Step 1: Check language-specific disk cache (even if expired, we'll use it as fallback)
+            // Step 1: Check language-specific disk cache
             var diskCachedPath = _cache.TryGetCachedPath(appId.ToString(), language, checkEnglishFallback: false);
             if (!string.IsNullOrEmpty(diskCachedPath))
             {
-                if (IsFreshImage(diskCachedPath))
-                {
-                    _imageCache[cacheKey] = diskCachedPath;
-                    TriggerImageDownloadCompletedEvent(appId, diskCachedPath);
-                    return diskCachedPath;
-                }
-                // If expired, keep the path and try to download fresh version, but use expired as fallback if download fails
-            }
-
-            // Step 2: For non-English languages, check English cache as potential fallback
-            string? englishFallbackPath = null;
-            if (!string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-            {
-                englishFallbackPath = _cache.TryGetCachedPath(appId.ToString(), "english", checkEnglishFallback: false);
-                if (!string.IsNullOrEmpty(englishFallbackPath) && IsFreshImage(englishFallbackPath))
-                {
-                    // Fresh English image found, we can use it immediately if target language download fails
-                    AppLogger.LogDebug($"Fresh English fallback available for {appId}");
-                }
-            }
-
-            // Step 3: Check failure tracking - if failed within 7 days for this language, skip download but use cache
-            if (_cache.ShouldSkipDownload(appId, language))
-            {
-                AppLogger.LogDebug($"Skipping {language} download for {appId} due to recent failure (within 7 days)");
-
-                // Use expired language-specific cache if available
-                if (!string.IsNullOrEmpty(diskCachedPath) && File.Exists(diskCachedPath) && ImageValidation.IsValidImage(diskCachedPath))
-                {
-                    AppLogger.LogDebug($"Using expired {language} cache for {appId}");
-                    _imageCache[cacheKey] = diskCachedPath;
-                    TriggerImageDownloadCompletedEvent(appId, diskCachedPath);
-                    return diskCachedPath;
-                }
-
-                // Fall back to English
-                return await TryEnglishFallbackAsync(appId, language, cacheKey).ConfigureAwait(false);
-            }
-
-            // Step 4: Try to download language-specific image
-            var downloadResult = await TryDownloadLanguageSpecificImageAsync(appId, language, cacheKey).ConfigureAwait(false);
-            if (downloadResult != null)
-            {
-                // Step 5: Download successful - remove failure record if exists and return
-                _cache.RemoveFailedRecord(appId, language);
-                return downloadResult;
-            }
-
-            // Step 6: Language-specific download failed - record failure only if not cancelled
-            if (!_cts.IsCancellationRequested)
-            {
-                _cache.RecordFailedDownload(appId, language);
-                AppLogger.LogDebug($"Failed to download {language} image for {appId}");
-            }
-            else
-            {
-                AppLogger.LogDebug($"Download for {appId} ({language}) was cancelled, not recording failure");
-            }
-
-            // Step 7: Use expired language-specific cache as fallback if available
-            if (!string.IsNullOrEmpty(diskCachedPath) && File.Exists(diskCachedPath) && ImageValidation.IsValidImage(diskCachedPath))
-            {
-                AppLogger.LogDebug($"Using expired {language} cache as fallback for {appId}");
                 _imageCache[cacheKey] = diskCachedPath;
                 TriggerImageDownloadCompletedEvent(appId, diskCachedPath);
                 return diskCachedPath;
             }
 
-            // Step 8: English fallback logic (only for non-English languages)
-            if (!string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
+            // Step 2: Download, unless this language is still backing off from an earlier failure
+            if (_cache.ShouldSkipDownload(appId, language))
             {
-                return await TryEnglishFallbackAsync(appId, language, cacheKey).ConfigureAwait(false);
+                AppLogger.LogDebug($"Skipping {language} download for {appId} due to recent failure");
+            }
+            else
+            {
+                var downloadedPath = await TryDownloadImageAsync(appId, language, cacheKey, token).ConfigureAwait(false);
+                if (downloadedPath != null)
+                {
+                    return downloadedPath;
+                }
             }
 
-            // If we reach here, English download failed - return fallback image
+            // Step 3: English fallback logic (only for non-English languages)
+            if (!string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
+            {
+                return await TryEnglishFallbackAsync(appId, cacheKey, token).ConfigureAwait(false);
+            }
+
+            // If we reach here, English is unavailable - return fallback image
             return GetFallbackImagePath();
         }
 
         /// <summary>
-        /// Attempts to download the language-specific image from multiple CDNs with failover.
+        /// Downloads the image for one language and records the outcome of the whole attempt once.
         /// </summary>
         /// <param name="appId">The Steam application ID.</param>
-        /// <param name="language">The target language code.</param>
-        /// <param name="cacheKey">The cache key for storing the result.</param>
-        /// <returns>The path to the downloaded image, or null if all CDN attempts fail.</returns>
+        /// <param name="language">The language code to download.</param>
+        /// <param name="cacheKey">The in-memory cache key the result is stored under.</param>
+        /// <param name="token">The token of the request this download belongs to.</param>
+        /// <returns>The path to the downloaded image, or null if it could not be downloaded.</returns>
         /// <remarks>
-        /// This method queries Steam Store API for the official header image URL, then attempts download from
-        /// multiple CDNs (Cloudflare, Steam, Akamai) using round-robin load balancing. Enforces concurrency limits
-        /// via semaphore to prevent resource exhaustion.
+        /// Queries the Steam Store API for the official header image URL, then tries that URL and the
+        /// predictable CDN URLs. Enforces concurrency limits via semaphore to prevent resource exhaustion.
+        /// The caller checks the failure back-off first.
         /// </remarks>
-        private async Task<string?> TryDownloadLanguageSpecificImageAsync(int appId, string language, string cacheKey)
+        private async Task<string?> TryDownloadImageAsync(int appId, string language, string cacheKey, CancellationToken token)
         {
             // Early exit if disposed
             if (_disposed) return null;
 
             // Wait for available download slot
-            await _downloadSemaphore.WaitAsync(_cts.Token).ConfigureAwait(false);
-
-            // Check again after acquiring semaphore in case Dispose was called while waiting
-            if (_disposed)
-            {
-                try { _downloadSemaphore.Release(); } catch { }
-                return null;
-            }
-
-            var pending = _pendingRequests.Count;
-            var available = _downloadSemaphore.CurrentCount;
-            AppLogger.LogDebug($"Starting download for {appId} ({language}) - Pending: {pending}, Available slots: {available}");
+            await _downloadSemaphore.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                var languageSpecificUrlMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                // Check again after acquiring semaphore in case Dispose was called while waiting
+                if (_disposed) return null;
 
-            static void AddUrl(Dictionary<string, List<string>> map, string url)
-            {
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                AppLogger.LogDebug($"Starting download for {appId} ({language}) - Pending: {_pendingRequests.Count}, Available slots: {_downloadSemaphore.CurrentCount}");
+
+                var store = await GetHeaderImageFromStoreApiAsync(appId, language, token).ConfigureAwait(false);
+                var urlTiers = BuildUrlTiers(appId, language, store.HeaderUrl);
+                var (result, allUrlsTried) = await TryDownloadWithCdnFailover(appId.ToString(), urlTiers, language, token).ConfigureAwait(false);
+
+                if (!string.IsNullOrEmpty(result.Path))
                 {
-                    var domain = uri.Host;
-                    if (!map.TryGetValue(domain, out var list))
+                    _cache.RemoveFailedRecord(appId, language);
+                    _imageCache[cacheKey] = result.Path;
+                    if (result.Downloaded)
                     {
-                        list = new List<string>();
-                        map[domain] = list;
+                        TriggerImageDownloadCompletedEvent(appId, result.Path);
                     }
-                    list.Add(url);
-                }
-            }
-
-            static List<string> RoundRobin(Dictionary<string, List<string>> map)
-            {
-                var domainQueues = map.ToDictionary(kv => kv.Key, kv => new Queue<string>(kv.Value));
-                var keys = domainQueues.Keys.ToList();
-                var result = new List<string>();
-                bool added;
-                do
-                {
-                    added = false;
-                    foreach (var key in keys)
-                    {
-                        var queue = domainQueues[key];
-                        if (queue.Count > 0)
-                        {
-                            result.Add(queue.Dequeue());
-                            added = true;
-                        }
-                    }
-                } while (added);
-                return result;
-            }
-
-            var header = await GetHeaderImageFromStoreApiAsync(appId, language, _cts.Token).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(header))
-            {
-                AddUrl(languageSpecificUrlMap, header);
-            }
-
-            // Fastly CDN (will be blocked if access too many times)
-            //if (!string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-            //{
-            //    AddUrl(languageSpecificUrlMap, $"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appId}/header_{language}.jpg");
-            //}
-
-            if (string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-            {
-                // Cloudflare CDN
-                AddUrl(languageSpecificUrlMap, $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg");
-
-                // Steam CDN
-                AddUrl(languageSpecificUrlMap, $"https://cdn.steamstatic.com/steam/apps/{appId}/header.jpg");
-
-                // Akamai CDN
-                AddUrl(languageSpecificUrlMap, $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg");
-            }
-            else
-            {
-                // Cloudflare CDN
-                AddUrl(languageSpecificUrlMap, $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/header_{language}.jpg");
-
-                // Steam CDN
-                AddUrl(languageSpecificUrlMap, $"https://cdn.steamstatic.com/steam/apps/{appId}/header_{language}.jpg");
-
-                // Akamai CDN
-                AddUrl(languageSpecificUrlMap, $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId}/header_{language}.jpg");
-            }
-
-                var languageUrls = RoundRobin(languageSpecificUrlMap);
-
-                // Use CDN load balancer with failover strategy
-                var result = await TryDownloadWithCdnFailover(appId.ToString(), languageUrls, language, appId, _cts.Token).ConfigureAwait(false);
-
-                if (!string.IsNullOrEmpty(result?.Path) && IsFreshImage(result.Value.Path))
-                {
-                    _imageCache[cacheKey] = result.Value.Path;
-                    if (result.Value.Downloaded)
-                    {
-                        TriggerImageDownloadCompletedEvent(appId, result.Value.Path);
-                    }
-                    return result.Value.Path;
+                    return result.Path;
                 }
 
-                // Clean up any invalid result
-                if (!string.IsNullOrEmpty(result?.Path))
+                if (token.IsCancellationRequested)
                 {
-                    try { File.Delete(result.Value.Path); } catch { }
+                    AppLogger.LogDebug($"Download for {appId} ({language}) was cancelled, not recording failure");
+                }
+                else if (!store.Answered || !allUrlsTried)
+                {
+                    // The one working URL may be the one that was never learned or never tried, so
+                    // this says nothing about whether the image exists.
+                    AppLogger.LogDebug($"No {language} image for {appId} this time (Store answered: {store.Answered}, all URLs tried: {allUrlsTried}), not recording failure");
+                }
+                else
+                {
+                    _cache.RecordFailedDownload(appId, language);
+                    AppLogger.LogDebug($"Failed to download {language} image for {appId}");
                 }
 
                 return null;
@@ -605,11 +458,6 @@ namespace CommonUtilities
                 {
                     // Semaphore was disposed during language switch or shutdown, ignore
                     AppLogger.LogDebug($"SharedImageService semaphore already disposed, skipping release");
-                }
-                catch (SemaphoreFullException)
-                {
-                    // Semaphore was already released, ignore
-                    AppLogger.LogDebug($"SharedImageService semaphore already at full count, skipping release");
                 }
             }
         }
@@ -618,178 +466,43 @@ namespace CommonUtilities
         /// Attempts to use English image as fallback when language-specific image is unavailable.
         /// </summary>
         /// <param name="appId">The Steam application ID.</param>
-        /// <param name="targetLanguage">The originally requested language (for logging purposes).</param>
         /// <param name="cacheKey">The cache key for storing the result.</param>
-        /// <returns>The path to English image (fresh or expired), or fallback icon if English also unavailable.</returns>
+        /// <param name="token">The token of the request this fallback belongs to.</param>
+        /// <returns>The path to the English image, or fallback icon if English is also unavailable.</returns>
         /// <remarks>
-        /// Priority order: fresh English cache → download fresh English → expired English cache → fallback icon.
+        /// Priority order: English cache → download English (unless it is backing off) → fallback icon.
         /// This ensures users see English images quickly while target language images are downloading in background.
         /// </remarks>
-        private async Task<string?> TryEnglishFallbackAsync(int appId, string targetLanguage, string cacheKey)
+        private async Task<string?> TryEnglishFallbackAsync(int appId, string cacheKey, CancellationToken token)
         {
-            // Check English cache first (prefer fresh, but accept expired as fallback)
             var englishCachedPath = _cache.TryGetCachedPath(appId.ToString(), "english", checkEnglishFallback: false);
-
-            // If fresh English cache exists, use it immediately
-            if (!string.IsNullOrEmpty(englishCachedPath) && IsFreshImage(englishCachedPath))
+            if (!string.IsNullOrEmpty(englishCachedPath))
             {
-                AppLogger.LogDebug($"Found fresh English cached image for {appId}, using as fallback");
+                AppLogger.LogDebug($"Found English cached image for {appId}, using as fallback");
                 _imageCache[cacheKey] = englishCachedPath;
                 TriggerImageDownloadCompletedEvent(appId, englishCachedPath);
                 return englishCachedPath;
             }
 
-            // Try to download fresh English image
-            var englishDownloadResult = await TryDownloadEnglishImageAsync(appId, cacheKey).ConfigureAwait(false);
-            if (englishDownloadResult != null)
+            // English has its own back-off. Going ahead regardless would record another failure on
+            // every load and keep pushing the next retry away.
+            if (_cache.ShouldSkipDownload(appId, "english"))
             {
-                AppLogger.LogDebug($"Downloaded fresh English image for {appId}");
-                return englishDownloadResult;
+                AppLogger.LogDebug($"Skipping English fallback download for {appId} due to recent failure");
             }
-
-            // Download failed - use expired English cache if available and valid
-            if (!string.IsNullOrEmpty(englishCachedPath) && File.Exists(englishCachedPath) && ImageValidation.IsValidImage(englishCachedPath))
+            else
             {
-                AppLogger.LogDebug($"Using expired English cached image for {appId} as fallback (download failed)");
-                _imageCache[cacheKey] = englishCachedPath;
-                TriggerImageDownloadCompletedEvent(appId, englishCachedPath);
-                return englishCachedPath;
+                var downloadedPath = await TryDownloadImageAsync(appId, "english", cacheKey, token).ConfigureAwait(false);
+                if (downloadedPath != null)
+                {
+                    AppLogger.LogDebug($"Downloaded English image for {appId}");
+                    return downloadedPath;
+                }
             }
 
             // No English image available - show fallback icon
             AppLogger.LogDebug($"No English image available for {appId}, showing fallback icon");
             return GetFallbackImagePath();
-        }
-
-        /// <summary>
-        /// Attempts to download the English version of a game image from multiple CDNs.
-        /// </summary>
-        /// <param name="appId">The Steam application ID.</param>
-        /// <param name="cacheKey">The cache key for storing the result.</param>
-        /// <returns>The path to the downloaded English image, or null if all attempts fail.</returns>
-        /// <remarks>
-        /// Similar to <see cref="TryDownloadLanguageSpecificImageAsync"/> but specifically for English images.
-        /// Records download failures to prevent retry storms. Uses same CDN failover strategy.
-        /// </remarks>
-        private async Task<string?> TryDownloadEnglishImageAsync(int appId, string cacheKey)
-        {
-            // Early exit if disposed
-            if (_disposed) return null;
-
-            // Wait for available download slot
-            await _downloadSemaphore.WaitAsync(_cts.Token).ConfigureAwait(false);
-
-            // Check again after acquiring semaphore in case Dispose was called while waiting
-            if (_disposed)
-            {
-                try { _downloadSemaphore.Release(); } catch { }
-                return null;
-            }
-
-            var pending = _pendingRequests.Count;
-            var available = _downloadSemaphore.CurrentCount;
-            AppLogger.LogDebug($"Starting English download for {appId} - Pending: {pending}, Available slots: {available}");
-            try
-            {
-                var languageSpecificUrlMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-
-            static void AddUrl(Dictionary<string, List<string>> map, string url)
-            {
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                {
-                    var domain = uri.Host;
-                    if (!map.TryGetValue(domain, out var list))
-                    {
-                        list = new List<string>();
-                        map[domain] = list;
-                    }
-                    list.Add(url);
-                }
-            }
-
-            static List<string> RoundRobin(Dictionary<string, List<string>> map)
-            {
-                var domainQueues = map.ToDictionary(kv => kv.Key, kv => new Queue<string>(kv.Value));
-                var keys = domainQueues.Keys.ToList();
-                var result = new List<string>();
-                bool added;
-                do
-                {
-                    added = false;
-                    foreach (var key in keys)
-                    {
-                        var queue = domainQueues[key];
-                        if (queue.Count > 0)
-                        {
-                            result.Add(queue.Dequeue());
-                            added = true;
-                        }
-                    }
-                } while (added);
-                return result;
-            }
-
-            // Get English header from Store API
-            var header = await GetHeaderImageFromStoreApiAsync(appId, "english", _cts.Token).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(header))
-            {
-                AddUrl(languageSpecificUrlMap, header);
-            }
-
-            // Cloudflare CDN
-            AddUrl(languageSpecificUrlMap, $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg");
-
-            // Steam CDN
-            AddUrl(languageSpecificUrlMap, $"https://cdn.steamstatic.com/steam/apps/{appId}/header.jpg");
-
-            // Akamai CDN
-            AddUrl(languageSpecificUrlMap, $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg");
-
-                var englishUrls = RoundRobin(languageSpecificUrlMap);
-
-                // Use CDN load balancer with failover strategy
-                var result = await TryDownloadWithCdnFailover(appId.ToString(), englishUrls, "english", appId, _cts.Token).ConfigureAwait(false);
-
-                if (!string.IsNullOrEmpty(result?.Path) && IsFreshImage(result.Value.Path))
-                {
-                    _imageCache[cacheKey] = result.Value.Path;
-                    if (result.Value.Downloaded)
-                    {
-                        TriggerImageDownloadCompletedEvent(appId, result.Value.Path);
-                    }
-                    return result.Value.Path;
-                }
-
-                // Clean up any invalid result and record failure
-                if (!string.IsNullOrEmpty(result?.Path))
-                {
-                    try { File.Delete(result.Value.Path); } catch { }
-                }
-
-                // Record English download failure only if not cancelled
-                if (!_cts.IsCancellationRequested)
-                {
-                    _cache.RecordFailedDownload(appId, "english");
-                }
-                return null;
-            }
-            finally
-            {
-                try
-                {
-                    _downloadSemaphore.Release();
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Semaphore was disposed during language switch or shutdown, ignore
-                    AppLogger.LogDebug($"SharedImageService semaphore already disposed, skipping release");
-                }
-                catch (SemaphoreFullException)
-                {
-                    // Semaphore was already released, ignore
-                    AppLogger.LogDebug($"SharedImageService semaphore already at full count, skipping release");
-                }
-            }
         }
 
         /// <summary>
@@ -837,43 +550,68 @@ namespace CommonUtilities
         }
 
         /// <summary>
+        /// Outcome of a Store API lookup. A lookup that got no answer says nothing about the game,
+        /// so it must not be confused with a game that has no header image.
+        /// </summary>
+        /// <param name="Answered">True if the Store answered, whether or not it knows a header image.</param>
+        /// <param name="HeaderUrl">The header image URL, or null if there is none or it is unknown.</param>
+        private readonly record struct StoreHeaderLookup(bool Answered, string? HeaderUrl);
+
+        /// <summary>
         /// Queries the Steam Store API to get the official header image URL for a game.
         /// </summary>
         /// <param name="appId">The Steam application ID.</param>
         /// <param name="language">The language code to request (e.g., "english", "tchinese").</param>
         /// <param name="cancellationToken">Cancellation token for request cancellation.</param>
-        /// <returns>The header image URL with language parameter, or null if API request fails.</returns>
+        /// <returns>Whether the Store answered, and the header image URL with language parameter if it has one.</returns>
         /// <remarks>
-        /// The Store API provides the most accurate image URLs but has rate limits. This method handles common
-        /// exceptions (HTTP errors, JSON parsing errors, timeouts) gracefully and returns null on failure.
+        /// The Store API provides the most accurate image URLs but has rate limits, so calls go through
+        /// <see cref="StoreApiThrottle"/>. This method handles common exceptions (HTTP errors, JSON
+        /// parsing errors, timeouts) gracefully and reports them as "not answered".
         /// Appends language parameter to URL if not already present.
         /// </remarks>
-        private async Task<string?> GetHeaderImageFromStoreApiAsync(int appId, string language, CancellationToken cancellationToken)
+        private async Task<StoreHeaderLookup> GetHeaderImageFromStoreApiAsync(int appId, string language, CancellationToken cancellationToken)
         {
             try
             {
+                if (!await _storeApiThrottle.WaitAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    AppLogger.LogDebug($"Skipping store API lookup for {appId}: the Store is refusing calls");
+                    return new StoreHeaderLookup(false, null);
+                }
+
                 var storeApiUrl = $"https://store.steampowered.com/api/appdetails?appids={appId}&l={language}";
                 using var response = await _httpClient.GetAsync(storeApiUrl, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
-                    return null;
+                    AppLogger.LogDebug($"Store API returned {(int)response.StatusCode} for {appId} ({language})");
+                    if (IsRefusal(response.StatusCode))
+                    {
+                        _storeApiThrottle.ReportRefused(GameImageCache.ParseRetryAfter(response));
+                    }
+                    return new StoreHeaderLookup(false, null);
                 }
 
-                var jsonContent = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var jsonContent = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 var storeData = JsonSerializer.Deserialize(jsonContent, StoreApiJsonContext.Default.DictionaryStringStoreApiResponse);
 
-                if (storeData != null && storeData.TryGetValue(appId.ToString(), out var app) && app.Success)
+                if (storeData == null || !storeData.TryGetValue(appId.ToString(), out var app))
                 {
-                    var header = app.Data?.HeaderImage;
-                    if (!string.IsNullOrEmpty(header))
-                    {
-                        if (!header.Contains("?"))
-                        {
-                            header += $"?l={language}";
-                        }
-                        return header;
-                    }
+                    AppLogger.LogDebug($"Store API response for {appId} does not mention the app");
+                    return new StoreHeaderLookup(false, null);
                 }
+
+                var header = app.Success ? app.Data?.HeaderImage : null;
+                if (string.IsNullOrEmpty(header))
+                {
+                    return new StoreHeaderLookup(true, null);
+                }
+
+                if (!header.Contains("?"))
+                {
+                    header += $"?l={language}";
+                }
+                return new StoreHeaderLookup(true, header);
             }
             catch (HttpRequestException ex)
             {
@@ -896,110 +634,183 @@ namespace CommonUtilities
             {
                 AppLogger.LogDebug($"Unexpected error parsing store API response for {appId}: {ex.Message}");
             }
-            return null;
+            return new StoreHeaderLookup(false, null);
+        }
+
+        private static bool IsRefusal(HttpStatusCode? statusCode) =>
+            statusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden;
+
+        /// <summary>
+        /// Lists the URLs to try for an image, grouped into tiers. All of a tier is tried before the
+        /// next one; the load balancer orders the URLs inside a tier.
+        /// </summary>
+        /// <param name="appId">The Steam application ID.</param>
+        /// <param name="language">The language code of the image.</param>
+        /// <param name="storeHeader">The header URL the Store returned, if any.</param>
+        private static List<List<string>> BuildUrlTiers(int appId, string language, string? storeHeader)
+        {
+            var isEnglish = string.Equals(language, "english", StringComparison.OrdinalIgnoreCase);
+            var fileName = isEnglish ? "header.jpg" : $"header_{language}.jpg";
+
+            // Fastly is left out: it blocks clients that access it too many times.
+            var staticUrls = new List<string>
+            {
+                $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/{fileName}",
+                $"https://cdn.steamstatic.com/steam/apps/{appId}/{fileName}",
+                $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId}/{fileName}",
+            };
+
+            if (storeHeader == null || !Uri.TryCreate(storeHeader, UriKind.Absolute, out var headerUri))
+            {
+                return new List<List<string>> { staticUrls };
+            }
+
+            // The Store's URL often is one of the predictable ones plus a query string.
+            var headerWithoutQuery = headerUri.GetLeftPart(UriPartial.Path);
+            staticUrls.RemoveAll(url => string.Equals(url, headerWithoutQuery, StringComparison.OrdinalIgnoreCase));
+
+            // The Store's URL is the only one that works for apps whose assets live under a hashed
+            // path, so it normally goes first. But without localized art the Store hands out the
+            // plain English header.jpg; there, header_{language}.jpg must get its chance first or
+            // the English image would be cached as the localized one.
+            var headerFirst = isEnglish
+                || Path.GetFileName(headerUri.AbsolutePath).Contains($"_{language}", StringComparison.OrdinalIgnoreCase)
+                || HasHashedPath(headerUri);
+
+            var headerTier = new List<string> { storeHeader };
+            return headerFirst
+                ? new List<List<string>> { headerTier, staticUrls }
+                : new List<List<string>> { staticUrls, headerTier };
         }
 
         /// <summary>
-        /// Downloads an image using CDN failover strategy with intelligent load balancing.
+        /// Checks for a content hash directory, as in ".../apps/{id}/{40 hex digits}/header.jpg".
+        /// </summary>
+        private static bool HasHashedPath(Uri uri) =>
+            uri.Segments.Any(segment => segment.Length == 41 && segment[40] == '/' && segment.AsSpan(0, 40).IndexOfAnyExcept(HexDigits) < 0);
+
+        /// <summary>
+        /// Downloads an image, moving on to the next URL until one works or all have been tried.
         /// </summary>
         /// <param name="cacheKey">The cache key for storing the downloaded image.</param>
-        /// <param name="cdnUrls">List of CDN URLs to try, in priority order.</param>
+        /// <param name="urlTiers">The URLs to try, from <see cref="BuildUrlTiers"/>.</param>
         /// <param name="language">The language code for the image.</param>
-        /// <param name="failureId">Optional app ID to record download failures for failure tracking.</param>
         /// <param name="cancellationToken">Cancellation token for request cancellation.</param>
-        /// <returns>The image result containing path and download status, or null if all CDNs fail.</returns>
+        /// <returns>
+        /// The image result (empty path if nothing worked), and whether every URL was really requested.
+        /// </returns>
         /// <remarks>
-        /// Attempts up to 3 CDN downloads, selecting the best available CDN based on:
+        /// Within a tier the best available CDN is selected based on:
         /// <list type="bullet">
         /// <item>Active request count (prefer less loaded CDNs)</item>
         /// <item>Success rate history</item>
-        /// <item>Whether CDN is currently blocked (429/403 responses trigger 5-minute blocks)</item>
         /// </list>
-        /// Records success/failure metrics for each CDN to optimize future selections.
+        /// A CDN that answers 429 or 403 is blocked for at least five minutes; its URLs are left out
+        /// until then. Records success/failure metrics for each CDN to optimize future selections.
+        /// Failure tracking is the caller's job: recorded per URL, the first failure would make the
+        /// cache skip the remaining CDNs.
         /// </remarks>
-        private async Task<GameImageCache.ImageResult?> TryDownloadWithCdnFailover(
+        private async Task<(GameImageCache.ImageResult Result, bool AllUrlsTried)> TryDownloadWithCdnFailover(
             string cacheKey,
-            List<string> cdnUrls,
+            List<List<string>> urlTiers,
             string language,
-            int? failureId,
             CancellationToken cancellationToken)
         {
-            if (cdnUrls == null || cdnUrls.Count == 0)
-                return null;
+            var nothing = new GameImageCache.ImageResult(string.Empty, false);
+            var allUrlsTried = true;
+            var attempt = 0;
+            var total = urlTiers.Sum(tier => tier.Count);
 
-            // Try up to 3 times (at least once per CDN)
-            var attemptedUrls = new HashSet<string>();
-            for (int attempt = 0; attempt < Math.Min(3, cdnUrls.Count); attempt++)
+            foreach (var tier in urlTiers)
             {
-                // Select best available CDN
-                var availableUrls = cdnUrls.Where(u => !attemptedUrls.Contains(u)).ToList();
-                if (availableUrls.Count == 0)
-                    break;
-
-                var selectedUrl = _cdnLoadBalancer.SelectBestCdn(availableUrls);
-                attemptedUrls.Add(selectedUrl);
-
-                if (!Uri.TryCreate(selectedUrl, UriKind.Absolute, out var uri))
+                var remaining = new List<string>(tier);
+                while (remaining.Count > 0)
                 {
-                    AppLogger.LogDebug($"Invalid URL: {selectedUrl}");
-                    continue;
-                }
-
-                var domain = uri.Host;
-                _cdnLoadBalancer.IncrementActiveRequests(domain);
-
-                try
-                {
-                    AppLogger.LogDebug($"Attempting download from {domain} (attempt {attempt + 1}/{Math.Min(3, cdnUrls.Count)})");
-
-                    var result = await _cache.GetImagePathAsync(
-                        cacheKey,
-                        uri,
-                        language,
-                        failureId,
-                        cancellationToken,
-                        checkEnglishFallback: false).ConfigureAwait(false);
-
-                    if (!string.IsNullOrEmpty(result.Path))
+                    if (cancellationToken.IsCancellationRequested)
                     {
-                        _cdnLoadBalancer.RecordSuccess(domain);
-                        AppLogger.LogDebug($"Successfully downloaded from {domain}");
-                        return result;
+                        return (nothing, false);
                     }
-                    else if (result.IsNotFound)
+
+                    // Re-evaluated each time: another download may have got a CDN blocked meanwhile
+                    var available = remaining.Where(url => !_cdnLoadBalancer.IsBlocked(new Uri(url).Host)).ToList();
+                    if (available.Count == 0)
                     {
-                        // 404 means image doesn't exist on any CDN - not a CDN failure
-                        // Record as success since the CDN responded correctly
-                        _cdnLoadBalancer.RecordSuccess(domain);
-                        AppLogger.LogDebug($"Image not found on {domain} (404) - trying next CDN");
+                        AppLogger.LogDebug($"Skipping {remaining.Count} URL(s) for {cacheKey} ({language}): CDN blocked");
+                        allUrlsTried = false;
+                        break;
                     }
-                    else
+
+                    var selectedUrl = _cdnLoadBalancer.SelectBestCdn(available);
+                    remaining.Remove(selectedUrl);
+
+                    var uri = new Uri(selectedUrl);
+                    var domain = uri.Host;
+                    _cdnLoadBalancer.IncrementActiveRequests(domain);
+
+                    try
+                    {
+                        AppLogger.LogDebug($"Attempting download from {domain} (attempt {++attempt}/{total})");
+
+                        var result = await _cache.GetImagePathAsync(
+                            cacheKey,
+                            uri,
+                            language,
+                            failureId: null,
+                            cancellationToken,
+                            checkEnglishFallback: false).ConfigureAwait(false);
+
+                        if (!string.IsNullOrEmpty(result.Path))
+                        {
+                            _cdnLoadBalancer.RecordSuccess(domain);
+                            AppLogger.LogDebug($"Successfully downloaded from {domain}");
+                            return (result, allUrlsTried);
+                        }
+
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            // The download was cut short, which says nothing about the CDN
+                            return (nothing, false);
+                        }
+
+                        if (result.IsNotFound)
+                        {
+                            // 404 means the image doesn't exist at this URL - not a CDN failure
+                            // Record as success since the CDN responded correctly
+                            _cdnLoadBalancer.RecordSuccess(domain);
+                            AppLogger.LogDebug($"Image not found on {domain} (404) - trying next URL");
+                        }
+                        else if (IsRefusal(result.StatusCode))
+                        {
+                            // Also counts as a failure in the CDN statistics
+                            _cdnLoadBalancer.RecordBlockedDomain(domain, GetCdnBlockDuration(result.RetryAfter));
+                            AppLogger.LogDebug($"CDN {domain} returned {result.StatusCode}, marking as blocked");
+                        }
+                        else
+                        {
+                            _cdnLoadBalancer.RecordFailure(domain);
+                            AppLogger.LogDebug($"Download failed from {domain} (empty result)");
+                        }
+                    }
+                    catch (Exception ex)
                     {
                         _cdnLoadBalancer.RecordFailure(domain);
-                        AppLogger.LogDebug($"Download failed from {domain} (empty result)");
+                        AppLogger.LogDebug($"Download error from {domain}: {ex.Message}");
                     }
-                }
-                catch (HttpRequestException ex) when (
-                    ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests ||
-                    ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
-                {
-                    // CDN returned rate limit or forbidden error, mark as blocked
-                    _cdnLoadBalancer.RecordBlockedDomain(domain, TimeSpan.FromMinutes(5));
-                    AppLogger.LogDebug($"CDN {domain} returned {ex.StatusCode} error, marking as blocked");
-                }
-                catch (Exception ex)
-                {
-                    _cdnLoadBalancer.RecordFailure(domain);
-                    AppLogger.LogDebug($"Download error from {domain}: {ex.Message}");
-                }
-                finally
-                {
-                    _cdnLoadBalancer.DecrementActiveRequests(domain);
+                    finally
+                    {
+                        _cdnLoadBalancer.DecrementActiveRequests(domain);
+                    }
                 }
             }
 
-            // All CDNs failed
-            return null;
+            // All URLs failed
+            return (nothing, allUrlsTried);
+        }
+
+        private static TimeSpan GetCdnBlockDuration(TimeSpan? retryAfter)
+        {
+            var duration = retryAfter > MinCdnBlock ? retryAfter.Value : MinCdnBlock;
+            return duration < MaxCdnBlock ? duration : MaxCdnBlock;
         }
 
         /// <summary>
@@ -1053,17 +864,6 @@ namespace CommonUtilities
         public void ClearGeneralCache() => ClearCache();
 
         /// <summary>
-        /// Cleanup duplicated English images that were previously copied to language-specific folders.
-        /// This removes redundant files and reclaims disk space.
-        /// </summary>
-        /// <param name="dryRun">If true, only reports what would be deleted without actually deleting</param>
-        /// <returns>Number of duplicated files found (and deleted if not dry run)</returns>
-        public int CleanupDuplicatedEnglishImages(bool dryRun = false)
-        {
-            return _cache.CleanupDuplicatedEnglishImages(dryRun);
-        }
-
-        /// <summary>
         /// Releases all resources used by the <see cref="SharedImageService"/>.
         /// </summary>
         /// <remarks>
@@ -1087,37 +887,6 @@ namespace CommonUtilities
             }
             _cache.Dispose();
             _imageCache.Clear();
-        }
-
-        /// <summary>
-        /// Validates that an image file exists, is readable, and passes MIME type validation.
-        /// </summary>
-        /// <param name="path">The file path to validate.</param>
-        /// <returns>True if the image is valid and fresh; otherwise, false.</returns>
-        /// <remarks>
-        /// Images are considered fresh if they pass MIME validation, regardless of age.
-        /// The 30-day TTL check has been removed - successfully cached images never expire.
-        /// </remarks>
-        private static bool IsFreshImage(string path)
-        {
-            try
-            {
-                if (!ImageValidation.IsValidImage(path))
-                {
-                    return false;
-                }
-
-                var info = new FileInfo(path);
-                // CHANGED: Successfully downloaded images never expire (was 30 days)
-                // Check removed - cached images are always considered fresh
-                // if (DateTime.UtcNow - info.LastWriteTimeUtc > TimeSpan.FromDays(30))
-                // {
-                //     return false;
-                // }
-                return true;
-            }
-            catch { }
-            return false;
         }
     }
 

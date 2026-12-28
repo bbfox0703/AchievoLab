@@ -14,7 +14,8 @@ namespace CommonUtilities
         {
             ["shared.cloudflare.steamstatic.com"] = "CF",
             ["cdn.steamstatic.com"] = "Steam",
-            ["shared.akamai.steamstatic.com"] = "Akamai"
+            ["shared.akamai.steamstatic.com"] = "Akamai",
+            ["shared.fastly.steamstatic.com"] = "Fastly"
         };
 
         /// <summary>

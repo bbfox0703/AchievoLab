@@ -8,46 +8,27 @@ using Xunit;
 public class ImageFailureTrackingServiceTests
 {
     [Fact]
-    public void MigratedRecordsRetainLastFailedTimestamp()
+    public void CleanupOldRecords_RemovesOnlyRecordsOlderThan30Days()
     {
-        // Never the default directory: that is the user's real failure log.
-        var dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
-        var tracker = new ImageFailureTrackingService(dir);
-        var xmlPath = tracker.GetXmlFilePath();
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var tracker = new ImageFailureTrackingService(tempDir);
 
-        var oldFile = Path.Combine(dir, "steam_games_failed.xml");
+        try
+        {
+            tracker.RecordFailedDownload(1, "english", failedAt: DateTime.UtcNow.AddDays(-31));
+            tracker.RecordFailedDownload(2, "english", failedAt: DateTime.UtcNow.AddDays(-31));
+            tracker.RecordFailedDownload(2, "tchinese", failedAt: DateTime.UtcNow.AddDays(-29));
 
-        var appId = Random.Shared.Next(700001, 800000);
-        var lastFailed = DateTime.Now.AddDays(-3);
-        var lastFailedStr = lastFailed.ToString("yyyy-MM-dd HH:mm:ss");
+            tracker.CleanupOldRecords();
 
-        var oldDoc = new XDocument(new XElement("FailedDownloads",
-            new XElement("Game",
-                new XAttribute("AppId", appId),
-                new XAttribute("GameName", "TestGame"),
-                new XAttribute("LastFailed", lastFailedStr))));
-        oldDoc.Save(oldFile);
-
-        tracker.MigrateOldFailedRecords();
-
-        var newDoc = XDocument.Load(xmlPath);
-        var migrated = newDoc.Root?.Elements("Game")
-            .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
-            .Elements("Language")
-            .FirstOrDefault(l => l.Attribute("Code")?.Value == "english")?
-            .Attribute("LastFailed")?.Value;
-
-        // Storage format changed to UTC ISO 8601 ("yyyy-MM-ddTHH:mm:ssZ") for DST safety;
-        // compare semantic instants instead of raw strings.
-        Assert.NotNull(migrated);
-        Assert.True(DateTime.TryParse(migrated,
-            System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AssumeLocal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-            out var migratedUtc));
-        Assert.Equal(lastFailed.ToUniversalTime(), migratedUtc, TimeSpan.FromSeconds(1));
-
-        // Cleanup
-        Directory.Delete(dir, true);
+            var record = Assert.Single(tracker.GetFailedRecords());
+            Assert.Equal((2, "tchinese"), (record.AppId, record.Language));
+            Assert.Single(XDocument.Load(tracker.GetXmlFilePath()).Root!.Elements("Game"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
     }
 
     [Fact]

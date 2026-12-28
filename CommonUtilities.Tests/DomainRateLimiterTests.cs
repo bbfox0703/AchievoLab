@@ -61,6 +61,28 @@ public class DomainRateLimiterTests
     }
 
     [Fact]
+    public async Task ReleaseWithoutOutcome_FreesTheSlotAndKeepsTheDelay()
+    {
+        var type = typeof(GameImageCache).Assembly.GetType("CommonUtilities.DomainRateLimiter", true)!;
+        var limiter = Activator.CreateInstance(type, new object[] { 1, 60d, 1d, 60d, TimeSpan.FromMilliseconds(1), 0d })!;
+        var uri = new Uri("http://example.com");
+        var waitMethod = type.GetMethod("WaitAsync", new[] { typeof(Uri), typeof(CancellationToken) })!;
+        var field = type.GetField("_domainExtraDelay", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var delays = (Dictionary<string, TimeSpan>)field.GetValue(limiter)!;
+
+        await (Task)waitMethod.Invoke(limiter, new object[] { uri, CancellationToken.None })!;
+        type.GetMethod("RecordCall")!.Invoke(limiter, new object?[] { uri, false, null });
+        var delayAfterFailure = delays[uri.Host];
+
+        await (Task)waitMethod.Invoke(limiter, new object[] { uri, CancellationToken.None })!;
+        type.GetMethod("ReleaseWithoutOutcome")!.Invoke(limiter, new object[] { uri });
+
+        Assert.Equal(delayAfterFailure, delays[uri.Host]);
+        // The only slot is free again
+        await ((Task)waitMethod.Invoke(limiter, new object[] { uri, CancellationToken.None })!).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
     public void RecordCall_DelayDoesNotExceedCap()
     {
         var type = typeof(GameImageCache).Assembly.GetType("CommonUtilities.DomainRateLimiter", true)!;

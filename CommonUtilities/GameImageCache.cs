@@ -2,9 +2,10 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -23,7 +24,9 @@ namespace CommonUtilities
         /// <param name="Path">The absolute file path to the image, or empty string if retrieval failed.</param>
         /// <param name="Downloaded">True if the image was freshly downloaded from a CDN; false if loaded from cache or failed.</param>
         /// <param name="IsNotFound">True if the image was not found (404); false otherwise. Used to distinguish "image doesn't exist" from "CDN failure".</param>
-        public readonly record struct ImageResult(string Path, bool Downloaded, bool IsNotFound = false);
+        /// <param name="StatusCode">The HTTP status of a rejected download, or null if it succeeded or failed without an HTTP error status.</param>
+        /// <param name="RetryAfter">How long the server asked to wait before the next request, if it did.</param>
+        public readonly record struct ImageResult(string Path, bool Downloaded, bool IsNotFound = false, HttpStatusCode? StatusCode = null, TimeSpan? RetryAfter = null);
 
         private readonly string _baseCacheDir;
         private readonly HttpClient _http;
@@ -33,8 +36,6 @@ namespace CommonUtilities
         private readonly TimeSpan _cacheDuration;
         private readonly ImageFailureTrackingService? _failureTracker;
         private readonly DomainRateLimiter _rateLimiter;
-        private readonly ConcurrentDictionary<string, (DateTime Time, bool WasNotFound)> _lastErrors = new();
-        private int _lastErrorsCleanupCounter;
 
         private int _totalRequests;
         private int _completed;
@@ -107,6 +108,27 @@ namespace CommonUtilities
         }
 
         /// <summary>
+        /// Turns a cache key into a file name. Achievement names are free text chosen by the game's
+        /// developer, so a key can contain path separators and other characters Windows rejects.
+        /// </summary>
+        /// <remarks>
+        /// Valid keys are returned unchanged so existing cache files still match. The hash keeps keys
+        /// apart that only differ in the replaced characters.
+        /// </remarks>
+        private static string GetSafeFileName(string cacheKey)
+        {
+            var invalidChars = Path.GetInvalidFileNameChars();
+            if (cacheKey.IndexOfAny(invalidChars) < 0)
+            {
+                return cacheKey;
+            }
+
+            var sanitized = string.Join("_", cacheKey.Split(invalidChars));
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(cacheKey));
+            return $"{sanitized}_{Convert.ToHexString(hash, 0, 4)}";
+        }
+
+        /// <summary>
         /// Raised whenever download progress changes. Parameters are the number
         /// of completed downloads and total initiated downloads.
         /// </summary>
@@ -165,7 +187,7 @@ namespace CommonUtilities
             }
 
             var dir = GetCacheDir(language);
-            var basePath = Path.Combine(dir, cacheKey);
+            var basePath = Path.Combine(dir, GetSafeFileName(cacheKey));
             var result = Check(basePath);
             if (result != null)
             {
@@ -174,7 +196,7 @@ namespace CommonUtilities
 
             if (checkEnglishFallback && !string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
             {
-                var englishBase = Path.Combine(GetCacheDir("english"), cacheKey);
+                var englishBase = Path.Combine(GetCacheDir("english"), GetSafeFileName(cacheKey));
                 return Check(englishBase);
             }
 
@@ -214,11 +236,13 @@ namespace CommonUtilities
         /// In-flight deduplication ensures multiple concurrent requests for the same image share a single download task.
         /// If the image is already cached and valid, it returns immediately with Downloaded=false.
         /// If failure tracking indicates recent failures for this ID+language, returns empty path without attempting download.
+        /// A caller that tries several URLs for one image must leave <paramref name="failureId"/> out and track the failure
+        /// itself, or the first failed URL makes the remaining ones be skipped.
         /// </remarks>
         public Task<ImageResult> GetImagePathAsync(string cacheKey, Uri uri, string language = "english", int? failureId = null, CancellationToken cancellationToken = default, bool checkEnglishFallback = true)
         {
             var cacheDir = GetCacheDir(language);
-            var basePath = Path.Combine(cacheDir, cacheKey);
+            var basePath = Path.Combine(cacheDir, GetSafeFileName(cacheKey));
 
             if (_inFlight.TryGetValue(basePath, out var existing))
             {
@@ -294,251 +318,6 @@ namespace CommonUtilities
         }
 
         /// <summary>
-        /// Gets the image path asynchronously by trying multiple CDN URLs in sequence with automatic English fallback.
-        /// This is the high-level multi-URL retrieval method used by SharedImageService for Steam CDN resilience.
-        /// </summary>
-        /// <param name="cacheKey">The cache key, typically the Steam AppID (e.g., "480").</param>
-        /// <param name="uris">A list of CDN URLs to try in order (e.g., Cloudflare, Akamai, Steam CDN).</param>
-        /// <param name="language">The target language for the image (default: "english").</param>
-        /// <param name="failureId">Optional AppID for failure tracking. Required for English fallback to work.</param>
-        /// <param name="cancellationToken">Cancellation token to abort the download operation.</param>
-        /// <param name="tryEnglishFallback">If true and non-English language fails after 2 404s, automatically tries English URLs (default: true).</param>
-        /// <param name="checkEnglishFallback">If true and target language is not English, checks English cache before downloading (default: true).</param>
-        /// <returns>An <see cref="ImageResult"/> containing the image path and whether it was downloaded, or null if all attempts failed.</returns>
-        /// <remarks>
-        /// This method implements the CDN fallback chain with smart 404 detection:
-        /// 1. Tries each URL in the provided list sequentially
-        /// 2. After 2 consecutive 404 errors for non-English languages, switches to English fallback URLs
-        /// 3. English fallback tries header.jpg and logo.png URLs from multiple CDNs
-        /// 4. Only records failure tracking if operation wasn't cancelled
-        /// 5. Returns the first successful download or cached image found
-        /// </remarks>
-        public async Task<ImageResult?> GetImagePathAsync(string cacheKey, IEnumerable<string> uris, string language = "english", int? failureId = null, CancellationToken cancellationToken = default, bool tryEnglishFallback = true, bool checkEnglishFallback = true)
-        {
-            var urlList = uris as IList<string> ?? uris.ToList();
-            int notFoundCount = 0;
-            var totalUrls = urlList.Count;
-
-            foreach (var url in urlList)
-            {
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                {
-                    var result = await GetImagePathAsync(cacheKey, uri, language, failureId, cancellationToken, checkEnglishFallback).ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(result.Path))
-                    {
-                        return result;
-                    }
-
-                    // Check if this was a 404 - use result.IsNotFound directly instead of _lastErrors lookup
-                    // because each URL has a different key in _lastErrors
-                    if (result.IsNotFound)
-                    {
-                        notFoundCount++;
-                        AppLogger.LogDebug($"404 count for {cacheKey} in {language}: {notFoundCount}/{totalUrls}");
-
-                        // After 2 CDN failures, try English fallback if we're not already on English
-                        if (tryEnglishFallback && notFoundCount >= 2 && !string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-                        {
-                            AppLogger.LogDebug($"Switching to English fallback for {cacheKey} after {notFoundCount} 404s");
-                            var fallback = await TryEnglishFallbackAsync(cacheKey, language, failureId, cancellationToken).ConfigureAwait(false);
-                            if (fallback != null)
-                            {
-                                return fallback;
-                            }
-                            if (failureId.HasValue)
-                            {
-                                _failureTracker?.RecordFailedDownload(failureId.Value, language);
-                            }
-                            return null;
-                        }
-                    }
-                }
-            }
-            // If we got enough 404s, try English fallback
-            if (tryEnglishFallback && notFoundCount >= 2 && failureId.HasValue && !string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-            {
-                AppLogger.LogDebug($"Trying English fallback for {cacheKey} after {notFoundCount} 404s");
-                var fallback = await TryEnglishFallbackAsync(cacheKey, language, failureId, cancellationToken).ConfigureAwait(false);
-                if (fallback != null)
-                {
-                    return fallback;
-                }
-            }
-            
-            // If no 404s but all URLs failed and we haven't tried English fallback yet, try it as a last resort
-            // But be careful not to record this as a failure if it's due to cancellation
-            if (tryEnglishFallback && notFoundCount == 0 && failureId.HasValue && !string.Equals(language, "english", StringComparison.OrdinalIgnoreCase))
-            {
-                try
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    AppLogger.LogDebug($"All {totalUrls} URLs failed for {cacheKey} in {language} with no 404s, trying English fallback as last resort");
-                    var fallback = await TryEnglishFallbackAsync(cacheKey, language, failureId, cancellationToken).ConfigureAwait(false);
-                    if (fallback != null)
-                    {
-                        return fallback;
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // Don't record failure for cancelled operations
-                    throw;
-                }
-            }
-            
-            // Only record failure if operation wasn't cancelled
-            if (failureId.HasValue && !cancellationToken.IsCancellationRequested)
-            {
-                _failureTracker?.RecordFailedDownload(failureId.Value, language);
-            }
-            return null;
-        }
-
-        /// <summary>
-        /// Checks if a URI has recently (within 10 seconds) returned a 404 Not Found error.
-        /// This is used to implement the 404-counting logic that triggers English fallback after 2 consecutive 404s.
-        /// </summary>
-        /// <param name="uri">The URI to check.</param>
-        /// <returns>True if the URI returned a 404 within the last 10 seconds, otherwise false.</returns>
-        private bool IsRecentNotFoundError(Uri uri)
-        {
-            var key = uri.ToString();
-            if (_lastErrors.TryGetValue(key, out var error))
-            {
-                // Consider an error recent if it happened within the last 10 seconds
-                var isRecent = DateTime.UtcNow - error.Time < TimeSpan.FromSeconds(10);
-                return isRecent && error.WasNotFound;
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// Records an error for a URI with timestamp and whether it was a 404 Not Found.
-        /// Used by the 404-counting logic to determine when to trigger English fallback.
-        /// </summary>
-        /// <param name="uri">The URI that failed.</param>
-        /// <param name="wasNotFound">True if the error was a 404 Not Found, false for other HTTP errors.</param>
-        private void RecordError(Uri uri, bool wasNotFound)
-        {
-            var key = uri.ToString();
-            _lastErrors[key] = (DateTime.UtcNow, wasNotFound);
-
-            // Periodically clean up stale entries to prevent unbounded growth
-            if (Interlocked.Increment(ref _lastErrorsCleanupCounter) % 100 == 0)
-            {
-                var cutoff = DateTime.UtcNow - TimeSpan.FromSeconds(30);
-                foreach (var kvp in _lastErrors)
-                {
-                    if (kvp.Value.Time < cutoff)
-                    {
-                        _lastErrors.TryRemove(kvp.Key, out _);
-                    }
-                }
-            }
-        }
-
-        /// <summary>
-        /// Attempts to download an English version of the image as fallback when the requested language is not available.
-        /// This is a critical part of the language fallback strategy that ensures users always see something.
-        /// </summary>
-        /// <param name="cacheKey">The cache key, typically the Steam AppID.</param>
-        /// <param name="originalLanguage">The originally requested language that failed (used for logging and failure tracking removal).</param>
-        /// <param name="failureId">The Steam AppID for constructing English CDN URLs. Required for this method to work.</param>
-        /// <param name="cancellationToken">Cancellation token to abort the download operation.</param>
-        /// <returns>An <see cref="ImageResult"/> with the English image path if found, otherwise null.</returns>
-        /// <remarks>
-        /// Fallback strategy:
-        /// 1. First checks if English image is already cached (instant return)
-        /// 2. If not cached, tries downloading from multiple English CDN URLs (header.jpg from Cloudflare, Steam CDN, Akamai)
-        /// 3. After 2 404s, tries logo.png URLs as final fallback
-        /// 4. Returns the English image path directly (no copying to original language folder)
-        /// 5. On success, removes the failure record for the original language
-        /// 6. On complete failure, records failure for English language
-        /// </remarks>
-        private async Task<ImageResult?> TryEnglishFallbackAsync(string cacheKey, string originalLanguage, int? failureId, CancellationToken cancellationToken)
-        {
-            AppLogger.LogDebug($"Attempting English fallback for {cacheKey} (original: {originalLanguage})");
-
-            if (!failureId.HasValue)
-            {
-                return null;
-            }
-
-            // First, check if there's already a valid English cached image
-            var existingEnglishPath = TryGetCachedPath(cacheKey, "english", checkEnglishFallback: false);
-            if (!string.IsNullOrEmpty(existingEnglishPath) && IsCacheValid(existingEnglishPath))
-            {
-                AppLogger.LogDebug($"Found existing English cached image for {cacheKey}, using directly as fallback");
-
-                _failureTracker?.RemoveFailedRecord(failureId.Value, originalLanguage);
-
-                // Return English image path directly - no copying needed
-                return new ImageResult(existingEnglishPath, false);
-            }
-
-            // Generate English header URLs
-            var englishHeaderUrls = new List<string>
-            {
-                $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{failureId}/header.jpg",
-                $"https://cdn.steamstatic.com/steam/apps/{failureId}/header.jpg",
-                $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{failureId}/header.jpg"
-            };
-
-            int notFoundCount = 0;
-            foreach (var url in englishHeaderUrls)
-            {
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                {
-                    var result = await GetImagePathAsync(cacheKey, uri, "english", failureId, cancellationToken).ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(result.Path))
-                    {
-                        _failureTracker?.RemoveFailedRecord(failureId.Value, originalLanguage);
-
-                        // Return English image path directly - no copying needed
-                        return new ImageResult(result.Path, true);
-                    }
-
-                    // Use result.IsNotFound directly instead of _lastErrors lookup
-                    // because each URL has a different key in _lastErrors
-                    if (result.IsNotFound)
-                    {
-                        notFoundCount++;
-                    }
-                }
-            }
-
-            if (notFoundCount >= 2)
-            {
-                // Try English logo URLs as a final fallback
-                var englishLogoUrls = new List<string>
-                {
-                    $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{failureId}/logo.png",
-                    $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{failureId}/logo_english.png"
-                };
-
-                foreach (var url in englishLogoUrls)
-                {
-                    if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                    {
-                        var result = await GetImagePathAsync(cacheKey, uri, "english", failureId, cancellationToken).ConfigureAwait(false);
-                        if (!string.IsNullOrEmpty(result.Path))
-                        {
-                            _failureTracker?.RemoveFailedRecord(failureId.Value, originalLanguage);
-
-                            // Return English image path directly - no copying needed
-                            return new ImageResult(result.Path, true);
-                        }
-                    }
-                }
-            }
-
-            _failureTracker?.RecordFailedDownload(failureId.Value, "english");
-
-            return null;
-        }
-
-
-        /// <summary>
         /// Downloads an image from a CDN with rate limiting, MIME validation, and comprehensive error handling.
         /// This is the low-level download worker that handles the actual HTTP request and file caching.
         /// </summary>
@@ -557,8 +336,8 @@ namespace CommonUtilities
         /// 3. Sends HTTP GET with image Accept headers
         /// 4. Handles 429 Too Many Requests and 403 Forbidden with Retry-After parsing
         /// 5. Validates Content-Type and maps to correct file extension via MimeToExtension
-        /// 6. Writes response stream to disk
-        /// 7. Validates downloaded file with MIME magic number check (prevents corrupted cache)
+        /// 6. Writes response stream to a temporary file
+        /// 7. Validates it with MIME magic number check and moves it into place (prevents corrupted cache)
         /// 8. Updates failure tracker on success/failure
         /// 9. Handles ObjectDisposedException gracefully during app shutdown or language switch
         /// 10. Distinguishes 404 Not Found (expected for localized images) from other errors
@@ -595,6 +374,7 @@ namespace CommonUtilities
                 bool success = false;
                 TimeSpan? retryDelay = null;
                 bool rateLimiterAcquired = false;
+                bool abandoned = false;
                 try
                 {
                     await _rateLimiter.WaitAsync(uri, cancellationToken).ConfigureAwait(false);
@@ -621,24 +401,37 @@ namespace CommonUtilities
                     }
 
                     var path = basePath + ext;
-                    await using (var fs = File.Create(path))
-                    {
-                        await response.Content.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
-                    }
 
-                    // Re-open and check what was just written. Only discard it when the bytes were
-                    // read and are not an image — an Unreadable result here means the file is
-                    // momentarily locked (an antivirus scan, say), not that the download is bad.
-                    var outcome = ImageValidation.Validate(path);
-                    if (outcome == ImageValidationOutcome.Invalid)
+                    // Never write to the final path directly: cached images are kept forever, so a
+                    // crash halfway through would leave a broken one behind for good.
+                    var tempPath = $"{basePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                    try
                     {
-                        try { File.Delete(path); } catch { }
-                        throw new InvalidDataException("Invalid image file");
-                    }
+                        await using (var fs = File.Create(tempPath))
+                        {
+                            await response.Content.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
+                        }
 
-                    if (outcome == ImageValidationOutcome.Unreadable)
+                        // Re-open and check what was just written. Only discard it when the bytes were
+                        // read and are not an image — an Unreadable result here means the file is
+                        // momentarily locked (an antivirus scan, say), not that the download is bad.
+                        var outcome = ImageValidation.Validate(tempPath);
+                        if (outcome == ImageValidationOutcome.Invalid)
+                        {
+                            throw new InvalidDataException("Invalid image file");
+                        }
+
+                        if (outcome == ImageValidationOutcome.Unreadable)
+                        {
+                            AppLogger.LogDebug($"Downloaded image '{tempPath}' could not be re-read for validation; keeping it.");
+                        }
+
+                        await MoveIntoCacheAsync(tempPath, path, cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
                     {
-                        AppLogger.LogDebug($"Downloaded image '{path}' could not be re-read for validation; keeping it.");
+                        // Already gone after a successful move
+                        try { File.Delete(tempPath); } catch { }
                     }
 
                     if (failureId.HasValue)
@@ -652,7 +445,6 @@ namespace CommonUtilities
                 {
                     // Check if it's a 404 - this is expected for many localized images
                     bool isNotFound = ex.StatusCode == System.Net.HttpStatusCode.NotFound;
-                    RecordError(uri, isNotFound);
 
                     if (isNotFound)
                     {
@@ -668,12 +460,13 @@ namespace CommonUtilities
                         {
                             _failureTracker?.RecordFailedDownload(failureId.Value, language);
                         }
-                        return new ImageResult(string.Empty, false);
+                        return new ImageResult(string.Empty, false, StatusCode: ex.StatusCode, RetryAfter: retryDelay);
                     }
                 }
                 catch (TaskCanceledException ex)
                 {
-                    if (!cancellationToken.IsCancellationRequested)
+                    abandoned = cancellationToken.IsCancellationRequested;
+                    if (!abandoned)
                     {
                         AppLogger.LogDebug($"Request timeout for {uri}: {ex.Message}");
                         if (failureId.HasValue)
@@ -685,7 +478,8 @@ namespace CommonUtilities
                 }
                 catch (OperationCanceledException ex)
                 {
-                    if (!cancellationToken.IsCancellationRequested)
+                    abandoned = cancellationToken.IsCancellationRequested;
+                    if (!abandoned)
                     {
                         AppLogger.LogDebug($"Unexpected cancellation for {uri}: {ex.Message}");
                         if (failureId.HasValue)
@@ -699,6 +493,7 @@ namespace CommonUtilities
                 {
                     // CRITICAL: Semaphore (concurrency or rate limiter) was disposed during download
                     // This happens during language switch or app shutdown
+                    abandoned = true;
                     AppLogger.LogDebug($"Semaphore disposed during download for {uri}: {ex.Message}");
                     return new ImageResult(string.Empty, false);
                 }
@@ -717,7 +512,15 @@ namespace CommonUtilities
                     {
                         try
                         {
-                            _rateLimiter.RecordCall(uri, success, retryDelay);
+                            if (abandoned)
+                            {
+                                // Stopped by us, not by the server: must not slow down the next request
+                                _rateLimiter.ReleaseWithoutOutcome(uri);
+                            }
+                            else
+                            {
+                                _rateLimiter.RecordCall(uri, success, retryDelay);
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -741,6 +544,41 @@ namespace CommonUtilities
                 }
                 // Note: _inFlight cleanup, _completed increment, and ReportProgress() are now handled
                 // in the wrapper task in GetImagePathAsync to avoid a race condition
+            }
+        }
+
+        /// <summary>
+        /// Moves a finished download to its cache path.
+        /// </summary>
+        /// <remarks>
+        /// AnSAM and MyOwnGames share the cache folder, so the other process may be reading or writing
+        /// the same image right now, which makes the move fail. The image it wrote is as good as ours.
+        /// </remarks>
+        private static async Task MoveIntoCacheAsync(string tempPath, string path, CancellationToken cancellationToken)
+        {
+            const int maxAttempts = 3;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (ImageValidation.Validate(path) != ImageValidationOutcome.Invalid)
+                    {
+                        AppLogger.LogDebug($"Could not replace '{path}' ({ex.Message}); using the image already there.");
+                        return;
+                    }
+
+                    if (attempt == maxAttempts)
+                    {
+                        throw;
+                    }
+                }
+
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -782,108 +620,14 @@ namespace CommonUtilities
         }
 
         /// <summary>
-        /// Cleanup duplicated English images that were copied to language-specific folders.
-        /// This removes files from language folders that are identical to English versions,
-        /// saving disk space and ensuring cache consistency.
-        /// </summary>
-        /// <param name="dryRun">If true, only reports what would be deleted without actually deleting</param>
-        /// <returns>Number of duplicated files found (and deleted if not dry run)</returns>
-        public int CleanupDuplicatedEnglishImages(bool dryRun = false)
-        {
-            var languages = new[] { "tchinese", "schinese", "japanese", "korean" };
-            var englishDir = GetCacheDir("english");
-            int duplicatesFound = 0;
-            long spaceReclaimed = 0;
-
-            if (!Directory.Exists(englishDir))
-            {
-                AppLogger.LogDebug("English cache directory does not exist, nothing to cleanup");
-                return 0;
-            }
-
-            foreach (var language in languages)
-            {
-                var languageDir = GetCacheDir(language);
-                if (!Directory.Exists(languageDir))
-                    continue;
-
-                var languageFiles = Directory.GetFiles(languageDir);
-                AppLogger.LogDebug($"Checking {languageFiles.Length} files in {language} folder for duplicates");
-
-                foreach (var languageFile in languageFiles)
-                {
-                    try
-                    {
-                        var fileName = Path.GetFileName(languageFile);
-                        var englishFile = Path.Combine(englishDir, fileName);
-
-                        // If English version exists
-                        if (File.Exists(englishFile))
-                        {
-                            // Compare file sizes first (faster than content comparison)
-                            var languageInfo = new FileInfo(languageFile);
-                            var englishInfo = new FileInfo(englishFile);
-
-                            if (languageInfo.Length == englishInfo.Length)
-                            {
-                                // Compare file content to confirm they're identical
-                                var languageBytes = File.ReadAllBytes(languageFile);
-                                var englishBytes = File.ReadAllBytes(englishFile);
-
-                                if (languageBytes.SequenceEqual(englishBytes))
-                                {
-                                    duplicatesFound++;
-                                    spaceReclaimed += languageInfo.Length;
-
-                                    if (dryRun)
-                                    {
-                                        AppLogger.LogDebug($"[DRY RUN] Would delete duplicated English image: {languageFile} ({languageInfo.Length} bytes)");
-                                    }
-                                    else
-                                    {
-                                        File.Delete(languageFile);
-                                        AppLogger.LogDebug($"Deleted duplicated English image: {languageFile} ({languageInfo.Length} bytes)");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogDebug($"Error processing {languageFile}: {ex.Message}");
-                    }
-                }
-            }
-
-            if (duplicatesFound > 0)
-            {
-                var spaceMB = spaceReclaimed / (1024.0 * 1024.0);
-                if (dryRun)
-                {
-                    AppLogger.LogDebug($"[DRY RUN] Found {duplicatesFound} duplicated files ({spaceMB:F2} MB that could be reclaimed)");
-                }
-                else
-                {
-                    AppLogger.LogDebug($"Cleaned up {duplicatesFound} duplicated files, reclaimed {spaceMB:F2} MB of disk space");
-                }
-            }
-            else
-            {
-                AppLogger.LogDebug("No duplicated English images found");
-            }
-
-            return duplicatesFound;
-        }
-
-        /// <summary>
         /// Validates that a cached image file is still valid and usable.
         /// Performs MIME magic number validation and TTL check to prevent corrupted or stale cache usage.
         /// </summary>
         /// <param name="path">The absolute path to the cached image file.</param>
-        /// <returns>True if the file is a valid image and hasn't exceeded the cache duration TTL, otherwise false.</returns>
+        /// <returns>True if the file is not known to be broken and hasn't exceeded the cache duration TTL, otherwise false.</returns>
         /// <remarks>
         /// Validation checks performed:
-        /// 1. MIME magic number validation via <see cref="ImageValidation.IsValidImage"/> (reads first few bytes to confirm it's a real image)
+        /// 1. MIME magic number validation via <see cref="ImageValidation.Validate"/> (reads first few bytes to confirm it's a real image)
         /// 2. Cache duration check - compares file's LastWriteTimeUtc against <see cref="_cacheDuration"/>
         ///
         /// As of current implementation, _cacheDuration defaults to TimeSpan.MaxValue, so successfully downloaded images never expire.
@@ -893,7 +637,9 @@ namespace CommonUtilities
         {
             try
             {
-                if (!ImageValidation.IsValidImage(path))
+                // A file that is locked right now is still cached; treating it as missing would
+                // download it again over the lock.
+                if (ImageValidation.Validate(path) == ImageValidationOutcome.Invalid)
                 {
                     return false;
                 }
@@ -914,14 +660,14 @@ namespace CommonUtilities
 
         /// <summary>
         /// Parses the Retry-After HTTP header from a 429 Too Many Requests or 403 Forbidden response.
-        /// Used by the rate limiter to respect CDN-imposed back-off delays.
+        /// Used to respect server-imposed back-off delays.
         /// </summary>
         /// <param name="response">The HTTP response message containing the Retry-After header.</param>
         /// <returns>
         /// A TimeSpan indicating how long to wait before retrying, or null if the header is missing or invalid.
         /// Supports both delta-seconds format (e.g., "120") and HTTP-date format (e.g., "Wed, 21 Oct 2015 07:28:00 GMT").
         /// </returns>
-        private static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
+        internal static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
         {
             var retry = response.Headers.RetryAfter;
             if (retry != null)
