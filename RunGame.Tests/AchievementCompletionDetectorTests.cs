@@ -18,17 +18,86 @@ namespace RunGame.Tests
         [InlineData("Obtain all achievements in the game")]
         [InlineData("Collect every achievement")]
         // Trophy wording (PlayStation-style ports).
+        [InlineData("Unlock every single achievement")]
+        [InlineData("Unlock 100% of the achievements")]
+        // Other verbs and tenses found in shipped games.
+        [InlineData("Unlocked all achievements.")]
+        [InlineData("Unlocked every achievement.")]
+        [InlineData("You have unlocked all achievements in the main game.")]
+        [InlineData("Acquired all achievements.")]
+        [InlineData("Acquire all achievements in the game.")]
+        [InlineData("Collected all achievements.")]
+        [InlineData("Get all Achievements")]
+        [InlineData("Clear all Achievements")]
+        [InlineData("Complete all achievements")]
+        [InlineData("Completed all achievements.")]
+        [InlineData("Complete all other achievements")]
+        [InlineData("Complete Every Non-DLC Achievement in 100% Orange Juice")]
+        [InlineData("Awarded for earning all available achievements.")]
+        [InlineData("Awarded for collecting every achievement.")]
+        [InlineData("Awarded for unlocking all other achievements.")]
+        // Passive.
+        [InlineData("All Achievements obtained.")]
+        [InlineData("All achievements have been unlocked.")]
+        // Naming the game.
+        [InlineData("Obtained all Death Stranding achievements.")]
+        [InlineData("Obtain all available FINAL FANTASY X achievements")]
+        [InlineData("Obtain all available FINAL FANTASY X-2 achievements")]
+        [InlineData("Earn all FINAL FANTASY VII REBIRTH achievements.")]
+        [InlineData("Obtained all Horizon Zero Dawn™ Remastered achievements.")]
+        [InlineData("Obtain every Achievement in Astroneer.")]
         [InlineData("Unlock all trophies")]
+        [InlineData("Acquired all trophies.")]
+        [InlineData("Unlock all trophies/achievements")]
         [InlineData("Earn every trophy")]
         // Traditional Chinese (requested).
         [InlineData("獲得所有成就")]
         [InlineData("解鎖所有成就")]
         [InlineData("取得所有獎盃")]
+        [InlineData("獲得所有實績")]
+        [InlineData("取得所有實績")]
+        [InlineData("獲得了所有的成就")]
+        [InlineData("獲得所有的獎盃。")]
+        [InlineData("完成所有其他成就")]
+        [InlineData("完成其他全部成就")]
+        [InlineData("獲得其他所有実績")]
+        [InlineData("全成就完成")]
+        [InlineData("成就全達成")]
+        [InlineData("完成遊戲中所有成就。")]
+        [InlineData("達成全部主遊戲成就。")]
+        [InlineData("你已解鎖主遊戲的所有成就。")]
+        [InlineData("在 100% 鮮橙汁中完成所有非 DLC 成就")]
+        [InlineData("獲得所有《DEATH STRANDING》成就。")]
+        [InlineData("獲得《地平線 西域禁地》的所有成就。")]
+        [InlineData("獲得全部已有的 FINAL FANTASY X-2 成就")]
+        [InlineData("已解鎖所有成就（不包含追加的成就）。")]
         // Simplified Chinese equivalents.
         [InlineData("获得所有成就")]
         [InlineData("解锁所有成就")]
-        // Japanese / Korean.
+        [InlineData("解锁全成就")]
+        [InlineData("取得所有实绩")]
+        [InlineData("获得了所有奖杯")]
+        [InlineData("解锁了全部的成就")]
+        [InlineData("获得所有主游戏成就。")]
+        [InlineData("在异星旅人中获得每个成就。")]
+        [InlineData("获得全部Death Stranding成就。")]
+        // Japanese.
         [InlineData("全実績を解除する")]
+        [InlineData("DLCを除く全実績を解除する")]
+        [InlineData("すべての実績を解除しました。（ただし追加分は除く）")]
+        [InlineData("すべてのトロフィーを取得した")]
+        [InlineData("全てのアチーブメントを取得した")]
+        [InlineData("全てのDEATH STRANDINGの実績を取得")]
+        [InlineData("ゲームで他の実績をすべて獲得する。")]
+        [InlineData("その他の実績をすべて解除")]
+        [InlineData("『Horizon Forbidden West』の実績をすべて獲得した")]
+        [InlineData("実績を全て揃えた")]
+        [InlineData("実績コンプリート")]
+        [InlineData("本編の実績を全て獲得する")]
+        // Korean.
+        [InlineData("모든 트로피를 획득했다.")]
+        [InlineData("다른 모든 도전 과제를 완료하세요")]
+        [InlineData("게임 본편의 업적을 모두 달성하십시오.")]
         [InlineData("모든 도전 과제 달성")]
         public void IsUnlockAllText_MatchesCompletionistPhrases(string text)
         {
@@ -45,6 +114,45 @@ namespace RunGame.Tests
         [InlineData("Defeat the final boss")]
         [InlineData("Collect all the coins in world 1")]
         [InlineData("Earn a gold medal")]
+        [InlineData("Unlock 50 achievements")]
+        [InlineData("Collect all 30 trophies")]
+        [InlineData("Collect all Coins and Trophies")]
+        [InlineData("Earn 10 coins for every achievement earned")]
+        [InlineData("I won the Galatron and all I got was this lousy achievement")]
+        [InlineData("Completed 100% of the Completion List.")]
+        // One category of the game's achievements, not all of them.
+        [InlineData("Earn all Card-related achievements")]
+        [InlineData("Earn all Fabric-related achievements")]
+        [InlineData("Earn all metal bar-related achievements")]
+        [InlineData("Earn all of the Snow Festival achievements")]
+        [InlineData("Earn all the Crazy Pumpkin Week achievements")]
+        [InlineData("Earn all the Saint Vallen’s Day achievements")]
+        [InlineData("Earn all DLC achievements")]
+        [InlineData("Unlock all hidden achievements")]
+        [InlineData("Complete all heroic achievements in the dungeon")]
+        [InlineData("Obtain all achievements in the dungeon")]
+        [InlineData("Obtain all achievements in Chapter 3")]
+        [InlineData("Obtain all achievements for the killing of the boss C’thalu")]
+        // Traditional / Simplified Chinese.
+        [InlineData("解鎖 50 項成就")]
+        [InlineData("達成安全成就")]
+        [InlineData("完全成就")]
+        [InlineData("完成所有成就目錄")]
+        [InlineData("完全稱霸成就目錄！")]
+        [InlineData("達成所有獎勵目標。（不含成就）")]
+        [InlineData("解鎖所有隱藏成就")]
+        [InlineData("完成所有DLC成就")]
+        [InlineData("达成成就目录中的所有成就")]
+        [InlineData("达成成就目录中的10个成就")]
+        [InlineData("我赢得了银河之星，而我得到的只有这个破成就")]
+        // Japanese / Korean.
+        [InlineData("50個の実績を解除する")]
+        [InlineData("全てのリワードを達成した。（実績以外）")]
+        [InlineData("すべての隠し実績を解除する")]
+        [InlineData("DLCの実績をすべて解除する")]
+        [InlineData("トロフィーコレクター")]
+        [InlineData("도전 과제 50개 잠금 해제")]
+        [InlineData("모든 리워드를 달성했다.(업적 제외)")]
         public void IsUnlockAllText_DoesNotMatchOrdinaryPhrases(string? text)
         {
             Assert.False(AchievementCompletionDetector.IsUnlockAllText(text));
@@ -170,6 +278,40 @@ namespace RunGame.Tests
 
             Assert.Single(blocked); // re-locked "B" projects to locked -> completionist blocked
             Assert.Equal(1, remaining);
+        }
+
+        [Fact]
+        public void WillBeUnlockedAfterStore_CountsTickedRowsThatStoreSkipsAsLocked()
+        {
+            // "A" is ticked but waits for its timer, so Store leaves it out: it stays locked, and the
+            // completionist must not be written yet.
+            var completionist = Ach("ALL", desc: "Unlock all achievements");
+            completionist.DesiredAchieved = true;
+            var scheduled = Ach("A");
+            scheduled.DesiredAchieved = true;
+            var all = new[] { completionist, scheduled };
+            var toWrite = new System.Collections.Generic.HashSet<AchievementInfo> { completionist };
+
+            var blocked = AchievementCompletionDetector.FindUnsafeCompletionists(
+                all, toWrite, a => AchievementCompletionDetector.WillBeUnlockedAfterStore(a, toWrite), out int remaining);
+
+            Assert.Same(completionist, Assert.Single(blocked));
+            Assert.Equal(1, remaining);
+        }
+
+        [Theory]
+        [InlineData(false, true, true, true)]   // being unlocked
+        [InlineData(true, false, true, false)]  // being re-locked
+        [InlineData(true, false, false, true)]  // unticked but not written
+        [InlineData(true, true, false, true)]   // untouched
+        public void WillBeUnlockedAfterStore_ProjectsRow(bool achieved, bool desired, bool written, bool expected)
+        {
+            var row = Ach("A", achieved);
+            row.DesiredAchieved = desired;
+            var toWrite = new System.Collections.Generic.HashSet<AchievementInfo>();
+            if (written) toWrite.Add(row);
+
+            Assert.Equal(expected, AchievementCompletionDetector.WillBeUnlockedAfterStore(row, toWrite));
         }
 
         [Fact]

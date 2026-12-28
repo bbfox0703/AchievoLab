@@ -38,9 +38,15 @@ namespace RunGame.Models
         public bool IsProtected => (Permission & 3) != 0;
 
         /// <summary>
+        /// Gets or sets a value indicating whether this statistic can be shown but not written
+        /// (average-rate stats).
+        /// </summary>
+        public bool IsReadOnly { get; set; }
+
+        /// <summary>
         /// Gets a value indicating whether this statistic can be modified by the user.
         /// </summary>
-        public bool IsNotProtected => !IsProtected;
+        public bool IsNotProtected => !IsProtected && !IsReadOnly;
 
         /// <summary>
         /// Gets or sets the current value of this statistic as an object.
@@ -75,6 +81,17 @@ namespace RunGame.Models
         protected void OnPropertyChanged(string propertyName)
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        }
+
+        /// <summary>
+        /// Returns a detached copy of the current values, without event subscribers. Rows stay bound
+        /// to their text boxes while a background Store runs, so Store must work on copies.
+        /// </summary>
+        public StatInfo Snapshot()
+        {
+            var copy = (StatInfo)MemberwiseClone();
+            copy.PropertyChanged = null;
+            return copy;
         }
     }
 

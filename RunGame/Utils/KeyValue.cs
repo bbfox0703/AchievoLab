@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -78,6 +79,8 @@ namespace RunGame.Utils
             return Value.ToString()!;
         }
 
+        // VDF numbers are always written with '.' and no grouping, whatever the Windows locale is.
+
         /// <summary>
         /// Converts this node's value to an integer.
         /// </summary>
@@ -90,7 +93,8 @@ namespace RunGame.Utils
             return Type switch
             {
                 KeyValueType.String or KeyValueType.WideString => 
-                    int.TryParse((string)Value!, out int value) ? value : defaultValue,
+                    int.TryParse((string)Value!, NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)
+                        ? value : defaultValue,
                 KeyValueType.Int32 => (int)Value!,
                 KeyValueType.Float32 => (int)(float)Value!,
                 _ => defaultValue
@@ -109,7 +113,8 @@ namespace RunGame.Utils
             return Type switch
             {
                 KeyValueType.String or KeyValueType.WideString => 
-                    float.TryParse((string)Value!, out float value) ? value : defaultValue,
+                    float.TryParse((string)Value!, NumberStyles.Float, CultureInfo.InvariantCulture, out float value)
+                        ? value : defaultValue,
                 KeyValueType.Int32 => (float)(int)Value!,
                 KeyValueType.Float32 => (float)Value!,
                 _ => defaultValue
@@ -128,10 +133,21 @@ namespace RunGame.Utils
             return Type switch
             {
                 KeyValueType.String or KeyValueType.WideString => 
-                    bool.TryParse((string)Value!, out bool value) ? value : defaultValue,
+                    ParseBoolean((string)Value!, defaultValue),
                 KeyValueType.Int32 => (int)Value! != 0,
+                KeyValueType.Float32 => (float)Value! != 0f,
+                KeyValueType.UInt64 => (ulong)Value! != 0,
                 _ => defaultValue
             };
+        }
+
+        // Steam schemas store string booleans as "1"/"0", not "true"/"false".
+        private static bool ParseBoolean(string text, bool defaultValue)
+        {
+            if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number))
+                return number != 0;
+
+            return bool.TryParse(text, out bool value) ? value : defaultValue;
         }
 
         /// <summary>
@@ -272,95 +288,6 @@ namespace RunGame.Utils
                 AppLogger.LogDebug($"Failed to read KeyValue binary stream: {ex.GetType().Name} - {ex.Message}");
                 return false;
             }
-        }
-
-        private static KeyValue? ReadBinaryKeyValue(BinaryReader reader)
-        {
-            var kv = new KeyValue { Valid = true };
-            
-            try
-            {
-                kv.Type = (KeyValueType)reader.ReadByte();
-                
-                if (kv.Type == KeyValueType.None)
-                {
-                    return kv;
-                }
-
-                kv.Name = ReadNullTerminatedString(reader);
-
-                switch (kv.Type)
-                {
-                    case KeyValueType.None:
-                        kv.Children = new List<KeyValue>();
-                        KeyValue? child;
-                        while ((child = ReadBinaryKeyValue(reader)) != null && child.Type != KeyValueType.None)
-                        {
-                            kv.Children.Add(child);
-                        }
-                        break;
-
-                    case KeyValueType.String:
-                        kv.Value = ReadNullTerminatedString(reader);
-                        break;
-
-                    case KeyValueType.Int32:
-                        kv.Value = reader.ReadInt32();
-                        break;
-
-                    case KeyValueType.Float32:
-                        kv.Value = reader.ReadSingle();
-                        break;
-
-                    case KeyValueType.Pointer:
-                        kv.Value = reader.ReadUInt32();
-                        break;
-
-                    case KeyValueType.WideString:
-                        kv.Value = ReadNullTerminatedWideString(reader);
-                        break;
-
-                    case KeyValueType.Color:
-                        kv.Value = reader.ReadUInt32();
-                        break;
-
-                    case KeyValueType.UInt64:
-                        kv.Value = reader.ReadUInt64();
-                        break;
-
-                    default:
-                        throw new InvalidDataException($"Unknown KeyValue type: {kv.Type}");
-                }
-
-                return kv;
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Failed to read binary KeyValue: {ex.GetType().Name} - {ex.Message}");
-                return null;
-            }
-        }
-
-        private static string ReadNullTerminatedString(BinaryReader reader)
-        {
-            var bytes = new List<byte>();
-            byte b;
-            while ((b = reader.ReadByte()) != 0)
-            {
-                bytes.Add(b);
-            }
-            return Encoding.UTF8.GetString(bytes.ToArray());
-        }
-
-        private static string ReadNullTerminatedWideString(BinaryReader reader)
-        {
-            var chars = new List<char>();
-            char c;
-            while ((c = (char)reader.ReadUInt16()) != 0)
-            {
-                chars.Add(c);
-            }
-            return new string(chars.ToArray());
         }
     }
 

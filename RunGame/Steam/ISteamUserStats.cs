@@ -4,7 +4,7 @@ namespace RunGame.Steam
 {
     /// <summary>
     /// Abstraction interface for Steam UserStats and Apps API functionality.
-    /// Implemented by both SteamGameClient (legacy vtable-based) and ModernSteamClient (SDK 162 flat API).
+    /// Implemented by SteamGameClient, and by UnavailableSteamClient for when Steam cannot be reached.
     /// </summary>
     public interface ISteamUserStats
     {
@@ -67,7 +67,10 @@ namespace RunGame.Steam
         /// <summary>
         /// Commits all pending achievement and statistic changes to Steam.
         /// </summary>
-        /// <returns>True if the changes were stored successfully; false otherwise.</returns>
+        /// <returns>
+        /// True if the upload was started. The servers can still refuse the changes; that outcome
+        /// arrives later through <see cref="RegisterUserStatsStoredCallback"/>.
+        /// </returns>
         bool StoreStats();
 
         /// <summary>
@@ -104,9 +107,9 @@ namespace RunGame.Steam
         void RegisterUserStatsCallback(System.Action<UserStatsReceived> callback);
 
         /// <summary>
-        /// Gets the current Steam UI language code.
+        /// Registers a callback to receive the final outcome of each StoreStats upload.
         /// </summary>
-        /// <returns>The language code (e.g., "english", "tchinese", "japanese").</returns>
-        string GetCurrentGameLanguage();
+        /// <param name="callback">The callback action to invoke when Steam reports the outcome.</param>
+        void RegisterUserStatsStoredCallback(System.Action<UserStatsStored> callback);
     }
 }

@@ -11,9 +11,9 @@ using CommonUtilities;
 namespace RunGame.Steam
 {
     /// <summary>
-    /// Legacy Steamworks client implementation using manual vtable parsing and steamclient64.dll.
+    /// Steamworks client implementation using manual vtable parsing and steamclient64.dll.
     /// This implementation manually creates pipes, connects to the global user, retrieves interface pointers,
-    /// and pumps callbacks on a timer. Works with older Steam clients and games.
+    /// and pumps callbacks on a timer.
     /// </summary>
     /// <remarks>
     /// Design notes:
@@ -22,7 +22,9 @@ namespace RunGame.Steam
     /// - Retrieves interface pointers with GetISteamUserStats(), GetISteamApps(), etc.
     /// - Pumps callbacks every 100ms using Steam_BGetCallback() timer
     /// - Requires proper cleanup: ReleaseUser(), ReleaseSteamPipe()
-    /// - Tries multiple interface versions with fallback (ISteamUserStats013/012/011, SteamUser012/020/019/018)
+    /// - Requires ISteamUserStats013: older versions start with RequestCurrentStats, which shifts every
+    ///   vtable slot by one, so binding them with these slots would swap lock and unlock
+    /// - Tries several SteamUser versions (012/020/019/018), whose GetSteamID slot is the same
     /// - Debug builds log operations without writing to Steam (safety feature)
     /// - Validates Steam is running, user is logged in, and AppID matches
     /// </remarks>
@@ -69,10 +71,10 @@ namespace RunGame.Steam
 
         // ISteamUtils delegates
         private readonly GetAppIdDelegate? _getAppId;
-        private readonly GetSteamUILanguageDelegate? _getSteamUILanguage;
         private readonly IntPtr _utils;
 
         private readonly List<Action<UserStatsReceived>> _userStatsCallbacks = new();
+        private readonly List<Action<UserStatsStored>> _userStatsStoredCallbacks = new();
         private readonly object _callbacksLock = new();
 
         /// <summary>
@@ -103,34 +105,6 @@ namespace RunGame.Steam
         /// <see cref="Initialized"/> guard instead of calling native Steam with released handles.
         /// </summary>
         private volatile bool _disposed;
-
-        /// <summary>
-        /// Gets the current Steam UI language code.
-        /// </summary>
-        /// <returns>The language code (e.g., "english", "tchinese", "japanese"), or "english" if unavailable.</returns>
-        public string GetCurrentGameLanguage()
-        {
-            // Default to English if we can't determine the language
-            try
-            {
-                if (Initialized && _getSteamUILanguage != null && _utils != IntPtr.Zero)
-                {
-                    var ptr = _getSteamUILanguage(_utils);
-                    if (ptr != IntPtr.Zero)
-                    {
-                        var lang = Marshal.PtrToStringAnsi(ptr);
-                        if (!string.IsNullOrEmpty(lang))
-                            return lang;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error getting Steam UI language: {ex.Message}");
-            }
-
-            return "english";
-        }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="SteamGameClient"/> class.
@@ -193,20 +167,15 @@ namespace RunGame.Steam
                                 _apps001 = _getISteamApps?.Invoke(_client, _user, _pipe, "STEAMAPPS_INTERFACE_VERSION001") ?? IntPtr.Zero;
                                 _utils = _getISteamUtils?.Invoke(_client, _pipe, "SteamUtils005") ?? IntPtr.Zero;
                                 
-                                // Try different UserStats interface versions
-                                string[] userStatsVersions = { "STEAMUSERSTATS_INTERFACE_VERSION013", "STEAMUSERSTATS_INTERFACE_VERSION012", "STEAMUSERSTATS_INTERFACE_VERSION011" };
-                                foreach (var version in userStatsVersions)
+                                const string userStatsVersion = "STEAMUSERSTATS_INTERFACE_VERSION013";
+                                _userStats = _getISteamUserStats?.Invoke(_client, _user, _pipe, userStatsVersion) ?? IntPtr.Zero;
+                                if (_userStats != IntPtr.Zero)
                                 {
-                                    _userStats = _getISteamUserStats?.Invoke(_client, _user, _pipe, version) ?? IntPtr.Zero;
-                                    if (_userStats != IntPtr.Zero)
-                                    {
-                                        AppLogger.LogDebug($"Successfully obtained {version} interface: {_userStats}");
-                                        break;
-                                    }
-                                    else
-                                    {
-                                        AppLogger.LogDebug($"Failed to get {version} interface");
-                                    }
+                                    AppLogger.LogDebug($"Successfully obtained {userStatsVersion} interface: {_userStats}");
+                                }
+                                else
+                                {
+                                    AppLogger.LogWarning($"Steam does not provide {userStatsVersion}. The Steam client is too old and must be updated.");
                                 }
                                 
                                 // Try different SteamUser interface versions starting with the one SAM uses
@@ -283,9 +252,7 @@ namespace RunGame.Steam
                                     if (utilsVTable != IntPtr.Zero)
                                     {
                                         _getAppId = Marshal.GetDelegateForFunctionPointer<GetAppIdDelegate>(Marshal.ReadIntPtr(utilsVTable + IntPtr.Size * 9));
-                                        _getSteamUILanguage = Marshal.GetDelegateForFunctionPointer<GetSteamUILanguageDelegate>(Marshal.ReadIntPtr(utilsVTable + IntPtr.Size * 22));
                                         AppLogger.LogDebug($"ISteamUtils005 GetAppId delegate initialized");
-                                        AppLogger.LogDebug($"ISteamUtils005 GetSteamUILanguage delegate initialized");
                                     }
                                 }
 
@@ -588,43 +555,13 @@ namespace RunGame.Steam
                 while (Steam_BGetCallback(_pipe, out var msg, out _))
                 {
                     // Only log important callbacks to reduce noise
-                    if (msg.Id == 1101 || msg.Id == 1040015 || msg.Id == 1040044)
+                    if (msg.Id == UserStatsReceivedId || msg.Id == UserStatsStoredId || msg.Id == 1040015 || msg.Id == 1040044)
                     {
                         AppLogger.LogDebug($"Steam callback received - ID: {msg.Id}, GameId: {_gameId}");
                     }
-                    
-                    if (msg.Id == 1101) // UserStatsReceived callback
-                    {
-                        try
-                        {
-                            var userStatsReceived = Marshal.PtrToStructure<UserStatsReceived>(msg.ParamPointer);
-                            AppLogger.LogDebug($"UserStatsReceived - GameId: {userStatsReceived.GameId}, Result: {userStatsReceived.Result}, UserId: {userStatsReceived.UserId}");
 
-                            // Snapshot under lock so Register/Clear can run concurrently
-                            // without throwing "Collection was modified" during iteration.
-                            Action<UserStatsReceived>[] callbacks;
-                            lock (_callbacksLock)
-                            {
-                                callbacks = _userStatsCallbacks.ToArray();
-                            }
-                            foreach (var callback in callbacks)
-                            {
-                                try
-                                {
-                                    callback(userStatsReceived);
-                                }
-                                catch (Exception ex)
-                                {
-                                    AppLogger.LogDebug($"Error in UserStatsReceived callback: {ex.Message}");
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Error processing UserStatsReceived: {ex.Message}");
-                        }
-                    }
-                    
+                    DispatchCallback(msg.Id, msg.ParamPointer);
+
                     Steam_FreeLastCallback(_pipe);
                 }
             }
@@ -638,11 +575,70 @@ namespace RunGame.Steam
             }
         }
 
+        /// <summary>
+        /// Decodes a Steam callback message and passes it to the registered listeners.
+        /// </summary>
+        /// <param name="id">The callback id.</param>
+        /// <param name="param">Pointer to the callback's payload struct.</param>
+        internal void DispatchCallback(int id, IntPtr param)
+        {
+            try
+            {
+                if (id == UserStatsReceivedId)
+                {
+                    var received = Marshal.PtrToStructure<UserStatsReceived>(param);
+                    AppLogger.LogDebug($"UserStatsReceived - GameId: {received.GameId}, Result: {received.Result}, UserId: {received.UserId}");
+                    InvokeCallbacks(_userStatsCallbacks, received);
+                }
+                else if (id == UserStatsStoredId)
+                {
+                    var stored = Marshal.PtrToStructure<UserStatsStored>(param);
+                    AppLogger.LogDebug($"UserStatsStored - GameId: {stored.GameId}, Result: {stored.Result}");
+                    InvokeCallbacks(_userStatsStoredCallbacks, stored);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogDebug($"Error processing Steam callback {id}: {ex.Message}");
+            }
+        }
+
+        private void InvokeCallbacks<T>(List<Action<T>> registered, T payload)
+        {
+            // Snapshot under lock so Register/Clear can run concurrently
+            // without throwing "Collection was modified" during iteration.
+            Action<T>[] callbacks;
+            lock (_callbacksLock)
+            {
+                callbacks = registered.ToArray();
+            }
+
+            foreach (var callback in callbacks)
+            {
+                try
+                {
+                    callback(payload);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.LogDebug($"Error in {typeof(T).Name} callback: {ex.Message}");
+                }
+            }
+        }
+
         public void RegisterUserStatsCallback(Action<UserStatsReceived> callback)
         {
             lock (_callbacksLock)
             {
                 _userStatsCallbacks.Add(callback);
+            }
+        }
+
+        public void RegisterUserStatsStoredCallback(Action<UserStatsStored> callback)
+        {
+            lock (_callbacksLock)
+            {
+                _userStatsStoredCallbacks.Add(callback);
             }
         }
 
@@ -700,6 +696,7 @@ namespace RunGame.Steam
             lock (_callbacksLock)
             {
                 _userStatsCallbacks.Clear();
+                _userStatsStoredCallbacks.Clear();
             }
 
             // Release handles if they were acquired, regardless of Initialized state
@@ -728,12 +725,30 @@ namespace RunGame.Steam
             public int ParamSize;
         }
 
-        [StructLayout(LayoutKind.Sequential)]
+        internal const int UserStatsReceivedId = 1101;
+        internal const int UserStatsStoredId = 1102;
+
+        /// <summary>
+        /// UserStatsReceived_t. CSteamID is 1-byte aligned in the SDK, so UserId directly follows
+        /// Result instead of being padded to offset 16.
+        /// </summary>
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
         public struct UserStatsReceived
         {
-            public ulong GameId;
-            public int Result;
-            public ulong UserId;
+            [FieldOffset(0)] public ulong GameId;
+            [FieldOffset(8)] public int Result;
+            [FieldOffset(12)] public ulong UserId;
+        }
+
+        /// <summary>
+        /// UserStatsStored_t: the servers' answer to a StoreStats upload. Result is an EResult;
+        /// 1 is success and 8 (InvalidParam) means stats broke a constraint and were reverted.
+        /// </summary>
+        [StructLayout(LayoutKind.Explicit, Size = 16)]
+        public struct UserStatsStored
+        {
+            [FieldOffset(0)] public ulong GameId;
+            [FieldOffset(8)] public int Result;
         }
 
         [LibraryImport("steamclient64", StringMarshalling = StringMarshalling.Utf8, EntryPoint = "CreateInterface")]
@@ -775,53 +790,56 @@ namespace RunGame.Steam
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate void ReleaseSteamPipeDelegate(IntPtr self, int pipe);
 
+        // Steam reads names and keys as UTF-8, while LPStr would use the Windows ANSI code page.
+
         // ISteamApps delegates
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool IsSubscribedAppDelegate(IntPtr self, uint appId);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate int GetAppDataDelegate(IntPtr self, uint appId,
-            [MarshalAs(UnmanagedType.LPStr)] string key, IntPtr value, int valueBufferSize);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string key, IntPtr value, int valueBufferSize);
 
         // ISteamUserStats delegates
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate ulong RequestUserStatsDelegate(IntPtr self, ulong steamIdUser);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool GetAchievementAndUnlockTimeDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name, out bool achieved, out uint unlockTime);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+            [MarshalAs(UnmanagedType.I1)] out bool achieved, out uint unlockTime);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool SetAchievementDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool ClearAchievementDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool GetStatIntDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name, out int value);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name, out int value);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool GetStatFloatDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name, out float value);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name, out float value);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool SetStatIntDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name, int value);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int value);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
+        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
         private delegate bool SetStatFloatDelegate(IntPtr self,
-            [MarshalAs(UnmanagedType.LPStr)] string name, float value);
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string name, float value);
 
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
@@ -829,15 +847,13 @@ namespace RunGame.Steam
 
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         [return: MarshalAs(UnmanagedType.I1)]
-        private delegate bool ResetAllStatsDelegate(IntPtr self, bool achievementsToo);
+        private delegate bool ResetAllStatsDelegate(IntPtr self,
+            [MarshalAs(UnmanagedType.I1)] bool achievementsToo);
 
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate void GetSteamIdDelegate(IntPtr self, out ulong steamId);
 
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate uint GetAppIdDelegate(IntPtr self);
-
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-        private delegate IntPtr GetSteamUILanguageDelegate(IntPtr self);
     }
 }

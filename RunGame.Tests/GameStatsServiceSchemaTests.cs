@@ -16,7 +16,6 @@ namespace RunGame.Tests
     ///
     /// Tests cover:
     /// - LoadUserGameStatsSchema success and failure paths
-    /// - GetSteamInstallPath helper method
     /// - KeyValue parsing and error handling
     /// - Localization (english, tchinese, fallback)
     /// - Achievement and stat definition parsing
@@ -30,59 +29,146 @@ namespace RunGame.Tests
 
         public GameStatsServiceSchemaTests()
         {
-            _mockSteamClient = new MockSteamUserStats();
-            _service = new GameStatsService(_mockSteamClient, 400); // Portal
-
-            // Create temporary test directory
+            // Stands in for Steam's folder, so no test depends on a local Steam installation.
             _testDirectory = Path.Combine(Path.GetTempPath(), $"GameStatsServiceTests_{Guid.NewGuid()}");
-            Directory.CreateDirectory(_testDirectory);
+            Directory.CreateDirectory(Path.Combine(_testDirectory, "appcache", "stats"));
+
+            _mockSteamClient = new MockSteamUserStats();
+            _service = new GameStatsService(_mockSteamClient, 400, _testDirectory); // Portal
         }
 
-        #region Helper Method Tests
+        #region Schema File Helpers
 
-        [Fact]
-        public void GetSteamInstallPath_Reflection_ReturnsValidPath()
+        private string SchemaPath => Path.Combine(_testDirectory, "appcache", "stats", "UserGameStatsSchema_400.bin");
+
+        /// <summary>Writes a schema whose "stats" section holds the given stat nodes.</summary>
+        private void WriteSchema(params (string Key, object Value)[][] stats)
         {
-            var method = typeof(GameStatsService).GetMethod("GetSteamInstallPath",
-                BindingFlags.NonPublic | BindingFlags.Static);
+            using var stream = File.Create(SchemaPath);
+            using var writer = new BinaryWriter(stream);
 
-            Assert.NotNull(method);
-
-            var result = method.Invoke(null, null) as string;
-
-            // Result should either be empty (Steam not installed) or a valid path
-            if (!string.IsNullOrEmpty(result))
+            WriteNode(writer, "400", new (string, object)[]
             {
-                Assert.True(Directory.Exists(result), $"Steam path should exist: {result}");
-                Assert.Contains("Steam", result, StringComparison.OrdinalIgnoreCase);
+                ("stats", stats.Select((stat, i) => (i.ToString(), (object)stat)).ToArray())
+            });
+            writer.Write((byte)KeyValueType.End);
+        }
+
+        private static void WriteNode(BinaryWriter writer, string key, object value)
+        {
+            void Header(KeyValueType type)
+            {
+                writer.Write((byte)type);
+                writer.Write(System.Text.Encoding.UTF8.GetBytes(key + "\0"));
+            }
+
+            switch (value)
+            {
+                case string text:
+                    Header(KeyValueType.String);
+                    writer.Write(System.Text.Encoding.UTF8.GetBytes(text + "\0"));
+                    break;
+                case int number:
+                    Header(KeyValueType.Int32);
+                    writer.Write(number);
+                    break;
+                case (string Key, object Value)[] children:
+                    Header(KeyValueType.None);
+                    foreach (var child in children)
+                    {
+                        WriteNode(writer, child.Key, child.Value);
+                    }
+                    writer.Write((byte)KeyValueType.End);
+                    break;
+                default:
+                    throw new ArgumentException($"Unsupported node value {value.GetType()}");
             }
         }
 
         #endregion
 
-        #region LoadUserGameStatsSchema - File Not Found Tests
+        #region LoadUserGameStatsSchema Tests
+
+        [Fact]
+        public void LoadUserGameStatsSchema_WhenFileMissing_ReturnsFalse()
+        {
+            Assert.False(_service.LoadUserGameStatsSchema("english"));
+        }
 
         [Fact]
         public void LoadUserGameStatsSchema_WhenSteamNotInstalled_ReturnsFalse()
         {
-            // This test assumes Steam is not installed or path is invalid
-            // In production, GetSteamInstallPath would return empty string
-            var result = _service.LoadUserGameStatsSchema("english");
-
-            // Should return false when schema file doesn't exist
-            // (unless Steam is actually installed and has schema for Portal)
-            Assert.IsType<bool>(result);
+            Assert.False(new GameStatsService(_mockSteamClient, 400, "").LoadUserGameStatsSchema("english"));
         }
 
         [Fact]
-        public void LoadUserGameStatsSchema_WithInvalidGameId_ReturnsFalse()
+        public void LoadUserGameStatsSchema_ReadsIncrementOnlyStoredAsString()
         {
-            var invalidGameService = new GameStatsService(_mockSteamClient, -1);
+            WriteSchema(
+                new (string, object)[] { ("type", "INT"), ("name", "kills"), ("incrementonly", "1") },
+                new (string, object)[] { ("type", "FLOAT"), ("name", "distance"), ("incrementonly", "0") });
+            _mockSteamClient.SetStatValue("kills", 10);
+            _mockSteamClient.SetStatValue("distance", 1.5f);
 
-            var result = invalidGameService.LoadUserGameStatsSchema("english");
+            Assert.True(_service.LoadUserGameStatsSchema("english"));
+            var stats = _service.GetStatistics();
 
-            // Should return false - negative game ID won't have schema file
-            Assert.False(result);
+            var kills = Assert.IsType<IntStatInfo>(stats.Single(s => s.Id == "kills"));
+            Assert.True(kills.IsIncrementOnly);
+            Assert.False(stats.Single(s => s.Id == "distance").IsIncrementOnly);
+
+            kills.IntValue = 9;
+            Assert.False(_service.SetStatistic(kills));
+        }
+
+        [Fact]
+        public void LoadUserGameStatsSchema_ShowsAverageRateStatsAsReadOnly()
+        {
+            WriteSchema(
+                new (string, object)[] { ("type", "AVGRATE"), ("name", "AverageScore") },
+                new (string, object)[] { ("type_int", 3), ("name", "OldFormat") },
+                new (string, object)[] { ("type", "FLOAT"), ("name", "plain") });
+            foreach (var id in new[] { "AverageScore", "OldFormat", "plain" })
+            {
+                _mockSteamClient.SetStatValue(id, 2.5f);
+            }
+
+            Assert.True(_service.LoadUserGameStatsSchema("english"));
+            var stats = _service.GetStatistics().Cast<FloatStatInfo>().ToDictionary(s => s.Id);
+
+            Assert.Equal(3, stats.Count);
+            foreach (var id in new[] { "AverageScore", "OldFormat" })
+            {
+                Assert.True(stats[id].IsReadOnly);
+                Assert.False(stats[id].IsNotProtected);
+                stats[id].FloatValue = 3f;
+                Assert.False(_service.SetStatistic(stats[id]));
+            }
+            Assert.True(stats["plain"].IsNotProtected);
+        }
+
+        [Fact]
+        public void LoadUserGameStatsSchema_WhenReloadFails_KeepsProtectionData()
+        {
+            WriteSchema(new (string, object)[]
+            {
+                ("type", "ACHIEVEMENTS"),
+                ("bits", new (string, object)[]
+                {
+                    ("0", new (string, object)[] { ("name", "guarded"), ("permission", "1") })
+                })
+            });
+            Assert.True(_service.LoadUserGameStatsSchema("english"));
+
+            // Parses, but has no stats section.
+            using (var writer = new BinaryWriter(File.Create(SchemaPath)))
+            {
+                WriteNode(writer, "400", new (string, object)[] { ("version", "1") });
+                writer.Write((byte)KeyValueType.End);
+            }
+
+            Assert.False(_service.LoadUserGameStatsSchema("tchinese"));
+            Assert.False(_service.SetAchievement("guarded", true));
         }
 
         #endregion
@@ -629,7 +715,7 @@ namespace RunGame.Tests
             public bool IsSubscribedApp(uint gameId) => true;
             public string? GetAppData(uint appId, string key) => null;
             public void RegisterUserStatsCallback(Action<SteamGameClient.UserStatsReceived> callback) { }
-            public string GetCurrentGameLanguage() => "english";
+            public void RegisterUserStatsStoredCallback(Action<SteamGameClient.UserStatsStored> callback) { }
         }
 
         #endregion
