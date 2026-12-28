@@ -14,10 +14,27 @@ using CommonUtilities;
 namespace AnSAM.Services
 {
     /// <summary>
+    /// Outcome of <see cref="GameCacheService.TryAddUserGame"/>.
+    /// </summary>
+    public enum AddUserGameResult
+    {
+        /// <summary>Steam did not confirm ownership, or is not available to ask.</summary>
+        NotOwned,
+
+        /// <summary>The app is owned and listed in usergames.xml.</summary>
+        Saved,
+
+        /// <summary>The app is owned, but usergames.xml could not be read or written.</summary>
+        OwnedButNotSaved
+    }
+
+    /// <summary>
     /// Handles reconciliation of the global game list, user cache and Steam ownership.
     /// </summary>
     public static class GameCacheService
     {
+        private static readonly TimeSpan UserGamesLockTimeout = TimeSpan.FromSeconds(5);
+
         /// <summary>
         /// Loads the global game list, resolves owned games and updates the user cache.
         /// Uses union of: games.xml (global) ??usergames.xml (user cache) ??steam_games.xml (MyOwnGames).
@@ -86,14 +103,10 @@ namespace AnSAM.Services
             {
                 try
                 {
-                    var userDoc = XDocument.Load(userGamesPath);
-                    foreach (var node in userDoc.Root?.Elements("game") ?? Enumerable.Empty<XElement>())
+                    foreach (var id in ReadUserGameIds(userGamesPath))
                     {
-                        if (int.TryParse(node.Attribute("id")?.Value, out var id))
-                        {
-                            ids.Add(id);
-                            cachedIds.Add(id);
-                        }
+                        ids.Add(id);
+                        cachedIds.Add(id);
                     }
 #if DEBUG
                     CommonUtilities.AppLogger.LogDebug($"Loaded {ids.Count} app IDs from usergames.xml");
@@ -174,11 +187,22 @@ namespace AnSAM.Services
             {
                 foreach (var id in ids)
                 {
+                    if (!steam.Initialized)
+                        break;
+
                     uint appId = (uint)id;
                     if (!steam.IsSubscribedApp(appId))
                         continue;
                     var title = steam.GetAppData(appId, "name") ?? appId.ToString(CultureInfo.InvariantCulture);
                     result.Add(new SteamAppData(id, title));
+                }
+
+                // The client was disposed because the window closed. Every later app then looks
+                // not owned, so saving would replace usergames.xml with a truncated list.
+                if (!steam.Initialized)
+                {
+                    AppLogger.LogDebug("Steam client closed during the ownership scan; usergames.xml left unchanged");
+                    return result;
                 }
             }
 
@@ -198,27 +222,24 @@ namespace AnSAM.Services
 
             try
             {
-                var tempPath = userGamesPath + ".tmp";
-                using (var writer = XmlWriter.Create(tempPath, new XmlWriterSettings { Indent = true, Encoding = Encoding.UTF8 }))
+                using var fileLock = new CrossProcessFileLock(userGamesPath);
+                if (await fileLock.TryAcquireAsync(UserGamesLockTimeout).ConfigureAwait(false))
                 {
-                    writer.WriteStartElement("games");
-                    foreach (var id in result.Select(g => g.AppId).Distinct().OrderBy(i => i))
-                    {
-                        writer.WriteStartElement("game");
-                        writer.WriteAttributeString("id", id.ToString(CultureInfo.InvariantCulture));
-                        writer.WriteEndElement();
-                    }
-                    writer.WriteEndElement();
+                    // The scan takes seconds, and "Launch by App ID" may have added a game meanwhile.
+                    // Keep what is on disk now unless this scan found it is not owned.
+                    var owned = result.Select(g => g.AppId);
+                    var addedSinceScan = ReadUserGameIdsForUpdate(userGamesPath).Where(id => !ids.Contains(id));
+                    WriteUserGameIds(userGamesPath, owned.Concat(addedSinceScan));
                 }
-
-                if (File.Exists(userGamesPath))
-                    File.Replace(tempPath, userGamesPath, null);
                 else
-                    File.Move(tempPath, userGamesPath);
+                {
+                    AppLogger.LogDebug("usergames.xml is locked by another process; owned games not saved");
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore cache failures
+                // The list is still usable without the cache.
+                AppLogger.LogDebug($"Failed to save usergames.xml: {ex.GetType().Name} - {ex.Message}");
             }
 
             return result;
@@ -250,50 +271,80 @@ namespace AnSAM.Services
         /// <param name="baseDir">Application data directory.</param>
         /// <param name="steam">Steam client used for ownership verification.</param>
         /// <param name="appId">The App ID to add.</param>
-        /// <returns>True if the app was verified and added, false otherwise.</returns>
-        public static bool TryAddUserGame(string baseDir, ISteamClient steam, int appId)
+        /// <returns>Whether the app is owned, and if so whether it was saved.</returns>
+        /// <remarks>Waits for the usergames.xml lock, so call it off the UI thread.</remarks>
+        public static AddUserGameResult TryAddUserGame(string baseDir, ISteamClient steam, int appId)
         {
-            if (!steam.Initialized)
-                return false;
-
-            // Verify user owns this game
-            if (!steam.IsSubscribedApp((uint)appId))
-                return false;
-
-            var cacheDir = Path.Combine(baseDir, "cache");
-            Directory.CreateDirectory(cacheDir);
-            var userGamesPath = Path.Combine(cacheDir, "usergames.xml");
+            if (!steam.Initialized || !steam.IsSubscribedApp((uint)appId))
+                return AddUserGameResult.NotOwned;
 
             try
             {
-                // Read existing IDs
-                var existingIds = new HashSet<int>();
-                if (File.Exists(userGamesPath))
+                var userGamesPath = Path.Combine(baseDir, "cache", "usergames.xml");
+
+                using var fileLock = new CrossProcessFileLock(userGamesPath);
+                if (!fileLock.TryAcquire(UserGamesLockTimeout))
                 {
-                    try
-                    {
-                        var doc = XDocument.Load(userGamesPath);
-                        foreach (var node in doc.Root?.Elements("game") ?? Enumerable.Empty<XElement>())
-                        {
-                            if (int.TryParse(node.Attribute("id")?.Value, out var id))
-                                existingIds.Add(id);
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore corrupt file, will recreate
-                    }
+                    AppLogger.LogDebug($"usergames.xml is locked by another process; App ID {appId} not saved");
+                    return AddUserGameResult.OwnedButNotSaved;
                 }
 
-                // Add new ID
-                existingIds.Add(appId);
+                WriteUserGameIds(userGamesPath, ReadUserGameIdsForUpdate(userGamesPath).Append(appId));
+#if DEBUG
+                AppLogger.LogDebug($"Added App ID {appId} to usergames.xml");
+#endif
+                return AddUserGameResult.Saved;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogDebug($"Failed to add App ID {appId} to usergames.xml: {ex.GetType().Name} - {ex.Message}");
+                return AddUserGameResult.OwnedButNotSaved;
+            }
+        }
 
-                // Write updated list
-                var tempPath = userGamesPath + ".tmp";
+        private static HashSet<int> ReadUserGameIds(string path)
+        {
+            var ids = new HashSet<int>();
+            foreach (var node in XDocument.Load(path).Root?.Elements("game") ?? Enumerable.Empty<XElement>())
+            {
+                if (int.TryParse(node.Attribute("id")?.Value, out var id))
+                    ids.Add(id);
+            }
+            return ids;
+        }
+
+        /// <summary>
+        /// Reads the current list before rewriting it. Only a missing or corrupt file counts as empty:
+        /// any other failure throws, because rewriting an unreadable list would lose the user's games.
+        /// </summary>
+        private static HashSet<int> ReadUserGameIdsForUpdate(string path)
+        {
+            if (!File.Exists(path))
+                return new HashSet<int>();
+
+            try
+            {
+                return ReadUserGameIds(path);
+            }
+            catch (XmlException ex)
+            {
+                AppLogger.LogDebug($"usergames.xml is corrupt and will be recreated: {ex.Message}");
+                return new HashSet<int>();
+            }
+        }
+
+        /// <summary>
+        /// Replaces usergames.xml. The caller must hold its <see cref="CrossProcessFileLock"/>.
+        /// </summary>
+        private static void WriteUserGameIds(string path, IEnumerable<int> ids)
+        {
+            var tempPath = $"{path}.{Environment.ProcessId}.tmp";
+            try
+            {
                 using (var writer = XmlWriter.Create(tempPath, new XmlWriterSettings { Indent = true, Encoding = Encoding.UTF8 }))
                 {
                     writer.WriteStartElement("games");
-                    foreach (var id in existingIds.OrderBy(i => i))
+                    foreach (var id in ids.Distinct().OrderBy(i => i))
                     {
                         writer.WriteStartElement("game");
                         writer.WriteAttributeString("id", id.ToString(CultureInfo.InvariantCulture));
@@ -302,25 +353,12 @@ namespace AnSAM.Services
                     writer.WriteEndElement();
                 }
 
-                if (File.Exists(userGamesPath))
-                    File.Replace(tempPath, userGamesPath, null);
-                else
-                    File.Move(tempPath, userGamesPath);
-
-#if DEBUG
-                CommonUtilities.AppLogger.LogDebug($"Added App ID {appId} to usergames.xml");
-#endif
-                return true;
+                File.Move(tempPath, path, overwrite: true);
             }
-#if DEBUG
-            catch (Exception ex)
-            {
-                CommonUtilities.AppLogger.LogDebug($"Failed to add App ID {appId} to usergames.xml: {ex.Message}");
-#else
             catch
             {
-#endif
-                return false;
+                try { File.Delete(tempPath); } catch { }
+                throw;
             }
         }
     }
