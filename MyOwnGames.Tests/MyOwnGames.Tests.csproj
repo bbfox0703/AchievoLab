@@ -15,6 +15,10 @@
     <Compile Include="../MyOwnGames/SteamApiJsonContext.cs" Link="SteamApiJsonContext.cs" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Renamed so RateLimiterService.FromAppSettings does not pick it up during tests. -->
+    <None Include="../MyOwnGames/appsettings.json" Link="shipped-appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.14" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
     <PackageReference Include="Microsoft.Testing.Extensions.Telemetry" Version="2.3.2" />

@@ -115,6 +115,32 @@ namespace CommonUtilities
         }
 
         /// <summary>
+        /// Picks the normal (restored) rectangle to persist, or null when none is known and the
+        /// previously saved placement should be left alone.
+        /// </summary>
+        /// <param name="live">
+        /// The window's current geometry, or null when its native window no longer exists.
+        /// </param>
+        /// <param name="isNormal">True when the window is neither maximized, minimized nor full screen.</param>
+        /// <param name="normalPosition">Last tracked position while Normal, if any.</param>
+        /// <param name="normalWidth">Last tracked width while Normal.</param>
+        /// <param name="normalHeight">Last tracked height while Normal.</param>
+        /// <param name="maximized">Whether the window should reopen maximized.</param>
+        public static WindowPlacementRecord? SelectForSave(
+            (int X, int Y, double Width, double Height)? live, bool isNormal,
+            (int X, int Y)? normalPosition, double normalWidth, double normalHeight, bool maximized)
+        {
+            // Live geometry is authoritative while Normal.
+            if (isNormal && live is { } current)
+                return new WindowPlacementRecord(current.X, current.Y, current.Width, current.Height, maximized);
+
+            var position = normalPosition ?? (live is { } l ? (l.X, l.Y) : null);
+            return position is { } p
+                ? new WindowPlacementRecord(p.X, p.Y, normalWidth, normalHeight, maximized)
+                : null;
+        }
+
+        /// <summary>
         /// Top-left (physical px) that centers a <paramref name="winW"/> ×
         /// <paramref name="winH"/> window inside <paramref name="screen"/>'s working
         /// area, never letting the title bar go above/left of that area.

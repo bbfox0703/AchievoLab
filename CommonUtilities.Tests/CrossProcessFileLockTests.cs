@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -122,6 +123,55 @@ namespace CommonUtilities.Tests
             using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
             Assert.False(await contender.TryAcquireAsync(TimeSpan.FromSeconds(30), cts.Token));
+        }
+
+        /// <summary>
+        /// TimeSpan.Zero is also default(TimeSpan), which used to stand for "30 seconds".
+        /// </summary>
+        [Fact]
+        public async Task ZeroTimeoutMakesASingleAttempt()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+
+            var attempt = contender.TryAcquireAsync(TimeSpan.Zero);
+            Assert.True(attempt.IsCompleted);
+            Assert.False(await attempt);
+
+            var stopwatch = Stopwatch.StartNew();
+            Assert.False(contender.TryAcquire(TimeSpan.Zero));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10));
+        }
+
+        [Fact]
+        public async Task InfiniteTimeoutWaitsUntilTheLockIsReleased()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+            var waiting = contender.TryAcquireAsync(Timeout.InfiniteTimeSpan);
+            Assert.False(waiting.IsCompleted);
+
+            held.Release();
+            Assert.True(await waiting);
+        }
+
+        [Fact]
+        public async Task InfiniteTimeoutCanBeCancelled()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+            using var cts = new CancellationTokenSource();
+            var waiting = contender.TryAcquireAsync(Timeout.InfiniteTimeSpan, cts.Token);
+            Assert.False(waiting.IsCompleted);
+
+            cts.Cancel();
+            Assert.False(await waiting);
         }
     }
 }

@@ -89,6 +89,10 @@ namespace CommonUtilities
         /// Validates that the configuration file is valid JSON and can be read.
         /// Basic validation - checks if file can be parsed as JSON.
         /// </summary>
+        /// <remarks>
+        /// I/O errors propagate: a file that is only locked right now is not invalid, and calling it
+        /// so would replace the user's settings with defaults.
+        /// </remarks>
         /// <returns>True if configuration is valid, false otherwise</returns>
         private bool ValidateConfiguration()
         {
@@ -119,11 +123,6 @@ namespace CommonUtilities
             catch (JsonException ex)
             {
                 AppLogger.LogDebug($"ConfigurationFileManager: JSON parse error: {ex.Message}");
-                return false;
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"ConfigurationFileManager: Validation error: {ex.Message}");
                 return false;
             }
         }
