@@ -10,15 +10,12 @@ public class ImageFailureTrackingServiceTests
     [Fact]
     public void MigratedRecordsRetainLastFailedTimestamp()
     {
-        var tracker = new ImageFailureTrackingService();
+        // Never the default directory: that is the user's real failure log.
+        var dir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var tracker = new ImageFailureTrackingService(dir);
         var xmlPath = tracker.GetXmlFilePath();
-        var dir = Path.GetDirectoryName(xmlPath)!;
 
         var oldFile = Path.Combine(dir, "steam_games_failed.xml");
-
-        // Clean up before test
-        if (File.Exists(oldFile)) File.Delete(oldFile);
-        if (File.Exists(oldFile + ".migrated")) File.Delete(oldFile + ".migrated");
 
         var appId = Random.Shared.Next(700001, 800000);
         var lastFailed = DateTime.Now.AddDays(-3);
@@ -50,9 +47,7 @@ public class ImageFailureTrackingServiceTests
         Assert.Equal(lastFailed.ToUniversalTime(), migratedUtc, TimeSpan.FromSeconds(1));
 
         // Cleanup
-        tracker.RemoveFailedRecord(appId, "english");
-        if (File.Exists(oldFile)) File.Delete(oldFile);
-        if (File.Exists(oldFile + ".migrated")) File.Delete(oldFile + ".migrated");
+        Directory.Delete(dir, true);
     }
 
     [Fact]

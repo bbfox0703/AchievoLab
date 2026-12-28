@@ -86,21 +86,19 @@ namespace CommonUtilities.Tests
         /// may only be released by the thread that took it.
         /// </summary>
         [Fact]
-        public async Task CanBeAcquiredAndReleasedOnDifferentThreads()
+        public void CanBeAcquiredAndReleasedOnDifferentThreads()
         {
             using var fileLock = new CrossProcessFileLock(_target);
 
-            var acquiredOn = await Task.Run(() =>
-            {
-                Assert.True(fileLock.TryAcquire(TimeSpan.FromSeconds(1)));
-                return Environment.CurrentManagedThreadId;
-            });
+            // A dedicated thread, joined before this one releases. Task.Run is free to hand both
+            // halves to the same pool thread, which made this test fail at random.
+            var acquired = false;
+            var acquirer = new Thread(() => acquired = fileLock.TryAcquire(TimeSpan.FromSeconds(1)));
+            acquirer.Start();
+            acquirer.Join();
+            Assert.True(acquired);
 
-            await Task.Run(() =>
-            {
-                Assert.NotEqual(acquiredOn, Environment.CurrentManagedThreadId);
-                fileLock.Release();
-            });
+            fileLock.Release();
 
             // Releasing from the other thread really worked, so it can be taken again.
             Assert.True(fileLock.TryAcquire(TimeSpan.FromSeconds(1)));

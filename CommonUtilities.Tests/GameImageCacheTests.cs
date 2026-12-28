@@ -17,7 +17,7 @@ using Xunit;
 public class GameImageCacheTests : IDisposable
 {
     private readonly string _baseCacheDir;
-    private readonly string? _originalXdg;
+    private readonly string _trackerDir;
     private readonly GameImageCache _cache;
     private readonly ImageFailureTrackingService _tracker;
 
@@ -25,11 +25,9 @@ public class GameImageCacheTests : IDisposable
     {
         _baseCacheDir = Path.Combine(Path.GetTempPath(), "GameImageCacheTests", Guid.NewGuid().ToString());
         Directory.CreateDirectory(_baseCacheDir);
-        _originalXdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
-        var dataHome = Path.Combine(_baseCacheDir, "data");
-        Directory.CreateDirectory(dataHome);
-        Environment.SetEnvironmentVariable("XDG_DATA_HOME", dataHome);
-        _tracker = new ImageFailureTrackingService();
+        // The parameterless tracker writes to the real %LOCALAPPDATA%\AchievoLab failure log.
+        _trackerDir = Path.Combine(_baseCacheDir, "data");
+        _tracker = new ImageFailureTrackingService(_trackerDir);
         _cache = new GameImageCache(_baseCacheDir, _tracker);
     }
 
@@ -46,7 +44,6 @@ public class GameImageCacheTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("XDG_DATA_HOME", _originalXdg);
         try { Directory.Delete(_baseCacheDir, true); }
         catch
         {
@@ -228,12 +225,13 @@ public class GameImageCacheTests : IDisposable
         using var listener = new HttpListener();
         listener.Prefixes.Add(prefix);
         listener.Start();
+        var clientReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var serverTask = Task.Run(async () =>
         {
             var ctx = await listener.GetContextAsync();
-            await Task.Delay(5000); // hold connection to allow cancellation
-            ctx.Response.StatusCode = 200;
-            ctx.Response.Close();
+            await clientReturned.Task; // hold the connection until the cancelled call has returned
+            try { ctx.Response.StatusCode = 200; ctx.Response.Close(); }
+            catch (HttpListenerException) { /* the client has already hung up */ }
             listener.Stop();
         });
 
@@ -241,6 +239,7 @@ public class GameImageCacheTests : IDisposable
         var downloadTask = _cache.GetImagePathAsync(id.ToString(), new Uri(prefix + "slow.png"), language, id, cts.Token);
         cts.CancelAfter(100);
         var result = await downloadTask;
+        clientReturned.SetResult();
         Assert.Equal(string.Empty, result.Path);
         Assert.False(result.Downloaded);
         await serverTask;
@@ -445,7 +444,7 @@ public class GameImageCacheTests : IDisposable
     public async Task RecordsFailureFor404sAndSkipsFurtherRequests()
     {
         var handler = new Always404Handler();
-        var tracker = new ImageFailureTrackingService();
+        var tracker = new ImageFailureTrackingService(_trackerDir);
         using var cache = new GameImageCache(_baseCacheDir, tracker, httpClient: new HttpClient(handler), disposeHttpClient: true);
 
         var language = "spanish";
@@ -764,17 +763,16 @@ public class GameImageCacheTests : IDisposable
         using var listener2 = new HttpListener();
         listener2.Prefixes.Add(prefix2);
         listener2.Start();
-        var contextTask = listener2.GetContextAsync();
-
-        var second = await _cache.GetImagePathAsync(id.ToString(), new Uri(prefix2 + "again.png"), "spanish", id);
-        await Task.Delay(200);
-        Assert.True(contextTask.IsCompleted);
-        if (contextTask.IsCompleted)
+        // Answer straight away: leaving the request hanging only made it wait out the 30 s timeout.
+        var serverTask2 = Task.Run(async () =>
         {
-            var ctx = await contextTask;
+            var ctx = await listener2.GetContextAsync();
             ctx.Response.StatusCode = 404;
             ctx.Response.Close();
-        }
+        });
+
+        var second = await _cache.GetImagePathAsync(id.ToString(), new Uri(prefix2 + "again.png"), "spanish", id);
+        await serverTask2.WaitAsync(TimeSpan.FromSeconds(5)); // the request was sent, not skipped
         listener2.Stop();
         Assert.Equal(string.Empty, second.Path);
 

@@ -30,7 +30,6 @@
     <PackageReference Include="HarfBuzzSharp.NativeAssets.WebAssembly" Version="14.2.1.1" />
     <PackageReference Include="HarfBuzzSharp.NativeAssets.Win32" Version="14.2.1.1" />
     <PackageReference Include="MicroCom.Runtime" Version="0.11.7" />
-    <PackageReference Include="runtime.win-x64.Microsoft.DotNet.ILCompiler" Version="10.0.14" />
     <PackageReference Include="SkiaSharp" Version="4.150.1" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.150.1" />
     <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.150.1" />
