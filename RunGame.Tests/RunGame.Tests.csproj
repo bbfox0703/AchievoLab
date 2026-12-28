@@ -15,13 +15,14 @@
     <Compile Include="../RunGame/Services/GameStatsService.cs" Link="GameStatsService.cs" />
     <Compile Include="../RunGame/Services/AchievementCompletionDetector.cs" Link="AchievementCompletionDetector.cs" />
     <Compile Include="../RunGame/Models/StatInfo.cs" Link="StatInfo.cs" />
+    <Compile Include="../RunGame/Models/StatValidationResult.cs" Link="StatValidationResult.cs" />
     <Compile Include="../RunGame/Models/AchievementDefinition.cs" Link="AchievementDefinition.cs" />
     <Compile Include="../RunGame/Models/StatDefinition.cs" Link="StatDefinition.cs" />
     <Compile Include="../RunGame/Models/AchievementInfo.cs" Link="AchievementInfo.cs" />
     <Compile Include="../RunGame/Steam/ISteamUserStats.cs" Link="ISteamUserStats.cs" />
     <Compile Include="../RunGame/Steam/SteamDllResolver.cs" Link="SteamDllResolver.cs" />
     <Compile Include="../RunGame/Steam/SteamGameClient.cs" Link="SteamGameClient.cs" />
-    <Compile Include="../RunGame/Steam/ModernSteamClient.cs" Link="ModernSteamClient.cs" />
+    <Compile Include="../RunGame/Steam/UnavailableSteamClient.cs" Link="UnavailableSteamClient.cs" />
     <Compile Include="../RunGame/Utils/KeyValue.cs" Link="KeyValue.cs" />
   </ItemGroup>
   <ItemGroup>

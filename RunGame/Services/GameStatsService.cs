@@ -28,6 +28,7 @@ namespace RunGame.Services
     {
         private readonly ISteamUserStats _steamClient;
         private readonly long _gameId;
+        private readonly string? _steamInstallPath;
         // Parse scratch space. Only LoadUserGameStatsSchema and its parse helpers touch these,
         // and only on the UI thread.
         private readonly List<AchievementDefinition> _achievementStaging = new();
@@ -57,16 +58,25 @@ namespace RunGame.Services
         public event EventHandler<UserStatsReceivedEventArgs>? UserStatsReceived;
 
         /// <summary>
+        /// Occurs when Steam's servers refuse changes that StoreStats had accepted for upload.
+        /// Raised on whichever thread pumps Steam callbacks, some time after StoreStats returned.
+        /// </summary>
+        public event EventHandler<UserStatsStoreRejectedEventArgs>? UserStatsStoreRejected;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="GameStatsService"/> class.
-        /// Registers a callback to receive UserStatsReceived events from Steam.
+        /// Registers callbacks for the stats events Steam sends.
         /// </summary>
         /// <param name="steamClient">The Steam client interface for accessing UserStats API.</param>
         /// <param name="gameId">The Steam AppID of the game.</param>
-        public GameStatsService(ISteamUserStats steamClient, long gameId)
+        /// <param name="steamInstallPath">Steam's folder, or null to look it up in the registry.</param>
+        public GameStatsService(ISteamUserStats steamClient, long gameId, string? steamInstallPath = null)
         {
             _steamClient = steamClient;
             _gameId = gameId;
+            _steamInstallPath = steamInstallPath;
             _steamClient.RegisterUserStatsCallback(OnUserStatsReceived);
+            _steamClient.RegisterUserStatsStoredCallback(OnUserStatsStored);
         }
 
         /// <summary>
@@ -89,8 +99,12 @@ namespace RunGame.Services
             try
             {
                 string fileName = $"UserGameStatsSchema_{_gameId}.bin";
-                string installPath = GetSteamInstallPath();
+                string? installPath = _steamInstallPath ?? SteamPathResolver.GetSteamInstallPath();
                 AppLogger.LogDebug($"Steam install path: {installPath}");
+                if (string.IsNullOrEmpty(installPath))
+                {
+                    return false;
+                }
                 
                 string appcachePath = Path.Combine(installPath, "appcache", "stats");
                 AppLogger.LogDebug($"Appcache stats path: {appcachePath}");
@@ -192,7 +206,6 @@ namespace RunGame.Services
                 
                 _achievementStaging.Clear();
                 _statStaging.Clear();
-                PublishDefinitions(); // readers see "nothing loaded" until the parse finishes
 
                 var gameIdStr = _gameId.ToString(CultureInfo.InvariantCulture);
                 AppLogger.LogDebug($"Looking for game ID section: {gameIdStr}");
@@ -234,6 +247,7 @@ namespace RunGame.Services
                         AppLogger.LogDebug("No valid game section found. This game may not have achievements/stats defined.");
                         // For games without achievements, we can still show the interface
                         // but with no data - this matches Legacy SAM behavior
+                        PublishDefinitions();
                         return true; // Return true but with empty definitions
                     }
                 }
@@ -286,7 +300,7 @@ namespace RunGame.Services
                             break;
                         case UserStatType.Float:
                         case UserStatType.AverageRate:
-                            ParseFloatStat(stat, currentLanguage);
+                            ParseFloatStat(stat, currentLanguage, isReadOnly: type == UserStatType.AverageRate);
                             break;
                         case UserStatType.Achievements:
                         case UserStatType.GroupAchievements:
@@ -309,6 +323,8 @@ namespace RunGame.Services
 
         /// <summary>
         /// Makes the freshly parsed definitions visible to other threads as one atomic swap.
+        /// Called only once a parse has succeeded: after a failed one the previous definitions stay,
+        /// so SetAchievement keeps knowing which achievements are protected.
         /// </summary>
         private void PublishDefinitions()
         {
@@ -348,7 +364,8 @@ namespace RunGame.Services
         /// </summary>
         /// <param name="stat">The KeyValue node containing the stat definition.</param>
         /// <param name="currentLanguage">The language code for localized display names.</param>
-        private void ParseFloatStat(KeyValue stat, string currentLanguage)
+        /// <param name="isReadOnly">True for average-rate stats, which are shown but not written.</param>
+        private void ParseFloatStat(KeyValue stat, string currentLanguage, bool isReadOnly)
         {
             var id = stat["name"].AsString("");
             string name = GetLocalizedString(stat["display"]["name"], currentLanguage, id);
@@ -362,7 +379,8 @@ namespace RunGame.Services
                 MaxChange = stat["maxchange"].AsFloat(0.0f),
                 IncrementOnly = stat["incrementonly"].AsBoolean(false),
                 DefaultValue = stat["default"].AsFloat(0.0f),
-                Permission = stat["permission"].AsInteger(0)
+                Permission = stat["permission"].AsInteger(0),
+                IsReadOnly = isReadOnly
             });
         }
 
@@ -453,15 +471,6 @@ namespace RunGame.Services
         }
 
         /// <summary>
-        /// Gets the current Steam UI language code.
-        /// </summary>
-        /// <returns>The language code (e.g., "english", "tchinese", "japanese").</returns>
-        public string GetCurrentGameLanguage()
-        {
-            return _steamClient.GetCurrentGameLanguage();
-        }
-
-        /// <summary>
         /// Retrieves all achievements with their current status (achieved/locked) and unlock times.
         /// Queries Steam API for each achievement defined in the loaded schema.
         /// </summary>
@@ -535,6 +544,7 @@ namespace RunGame.Services
                             OriginalValue = value,
                             IsIncrementOnly = intStat.IncrementOnly,
                             Permission = intStat.Permission,
+                            IsReadOnly = intStat.IsReadOnly,
                             MinValue = intStat.MinValue,
                             MaxValue = intStat.MaxValue,
                             MaxChange = intStat.MaxChange
@@ -560,6 +570,7 @@ namespace RunGame.Services
                             OriginalValue = value,
                             IsIncrementOnly = floatStat.IncrementOnly,
                             Permission = floatStat.Permission,
+                            IsReadOnly = floatStat.IsReadOnly,
                             MinValue = floatStat.MinValue,
                             MaxValue = floatStat.MaxValue,
                             MaxChange = floatStat.MaxChange
@@ -762,112 +773,170 @@ namespace RunGame.Services
         }
 
         /// <summary>
-        /// Sets a statistic to a new value with validation.
-        /// Validates IncrementOnly, Min/Max bounds, MaxChange constraints, and protection status.
-        /// Debug builds log the operation without writing to Steam.
+        /// Checks a statistic's edited value against its schema constraints. Writes nothing, so a
+        /// whole batch can be checked before the first change reaches Steam.
         /// </summary>
         /// <param name="stat">The statistic information object containing the new value.</param>
-        /// <returns>True if the operation succeeded (or was logged in debug mode); false if validation failed or the stat is protected.</returns>
+        /// <returns>The outcome, with a message for the user when the value is not allowed.</returns>
         /// <remarks>
         /// Validation rules:
-        /// - Protected stats (permission & 3 != 0) cannot be modified
+        /// - Protected stats (permission & 3 != 0) and average-rate stats cannot be modified
         /// - IncrementOnly stats cannot be decreased
         /// - Values must be within MinValue and MaxValue bounds
         /// - Change must not exceed MaxChange (if specified)
         /// </remarks>
-        public bool SetStatistic(StatInfo stat)
+        public static StatValidationResult ValidateStatistic(StatInfo stat)
         {
-            // Check if stat is protected
+            string label = $"'{stat.DisplayName}' ({stat.Id})";
+
             if (stat.IsProtected)
             {
-                AppLogger.LogDebug($"ERROR: Cannot modify protected stat {stat.Id} (Permission: {stat.Permission})");
+                return new StatValidationResult(StatValidationError.Protected,
+                    $"Statistic {label} is protected by the game developer and cannot be modified.");
+            }
+
+            if (stat.IsReadOnly)
+            {
+                return new StatValidationResult(StatValidationError.ReadOnly,
+                    $"Statistic {label} is an average rate, which can only be displayed.");
+            }
+
+            switch (stat)
+            {
+                case IntStatInfo i:
+                {
+                    // long: the difference of two ints can exceed int, and Math.Abs(int.MinValue) throws.
+                    long change = Math.Abs((long)i.IntValue - i.OriginalValue);
+                    return CheckConstraints(label,
+                        $"{i.OriginalValue}", $"{i.IntValue}", $"{i.MinValue}", $"{i.MaxValue}", $"{change}", $"{i.MaxChange}",
+                        decreases: i.IsIncrementOnly && i.IntValue < i.OriginalValue,
+                        inRange: i.IntValue >= i.MinValue && i.IntValue <= i.MaxValue,
+                        changeTooLarge: i.MaxChange > 0 && change > i.MaxChange);
+                }
+
+                case FloatStatInfo f:
+                {
+                    float change = Math.Abs(f.FloatValue - f.OriginalValue);
+                    return CheckConstraints(label,
+                        $"{f.OriginalValue}", $"{f.FloatValue}", $"{f.MinValue}", $"{f.MaxValue}", $"{change}", $"{f.MaxChange}",
+                        decreases: f.IsIncrementOnly && f.FloatValue < f.OriginalValue,
+                        inRange: f.FloatValue >= f.MinValue && f.FloatValue <= f.MaxValue,
+                        changeTooLarge: f.MaxChange > float.Epsilon && change > f.MaxChange);
+                }
+
+                default:
+                    return new StatValidationResult(StatValidationError.Unsupported,
+                        $"Statistic {label} has a type that cannot be written.");
+            }
+        }
+
+        private static StatValidationResult CheckConstraints(
+            string label, string original, string attempted, string min, string max, string change, string maxChange,
+            bool decreases, bool inRange, bool changeTooLarge)
+        {
+            if (decreases)
+            {
+                return new StatValidationResult(StatValidationError.DecreaseNotAllowed,
+                    $"Cannot decrease increment-only statistic {label}\n" +
+                    $"Original: {original}, Attempted: {attempted}\n\n" +
+                    "This statistic can only be increased, never decreased.");
+            }
+
+            if (!inRange)
+            {
+                return new StatValidationResult(StatValidationError.OutOfRange,
+                    $"Statistic {label} value out of range\n" +
+                    $"Attempted: {attempted}\n" +
+                    $"Valid range: [{min}, {max}]\n\n" +
+                    "Please enter a value within the allowed range.");
+            }
+
+            if (changeTooLarge)
+            {
+                return new StatValidationResult(StatValidationError.ChangeTooLarge,
+                    $"Statistic {label} change too large\n" +
+                    $"Original: {original}, Attempted: {attempted}\n" +
+                    $"Change: {change} (max allowed: {maxChange})\n\n" +
+                    $"This statistic can only change by {maxChange} at a time.");
+            }
+
+            return StatValidationResult.Valid;
+        }
+
+        /// <summary>
+        /// Validates a statistic with <see cref="ValidateStatistic"/> and writes its new value into
+        /// Steam's pending buffer. Debug builds log the operation without writing to Steam.
+        /// </summary>
+        /// <param name="stat">The statistic information object containing the new value.</param>
+        /// <returns>True if the operation succeeded (or was logged in debug mode); false if validation failed or Steam refused the value.</returns>
+        public bool SetStatistic(StatInfo stat)
+        {
+            var validation = ValidateStatistic(stat);
+            if (!validation.IsValid)
+            {
+                AppLogger.LogDebug($"ERROR: {validation.Error}: {validation.Message}");
                 return false;
             }
 
-            if (stat is IntStatInfo intStat)
+            return stat switch
             {
-                // Validate IncrementOnly constraint
-                if (intStat.IsIncrementOnly && intStat.IntValue < intStat.OriginalValue)
-                {
-                    AppLogger.LogDebug($"ERROR: Cannot decrease IncrementOnly stat {intStat.Id} from {intStat.OriginalValue} to {intStat.IntValue}");
-                    return false;
-                }
+                IntStatInfo intStat => WriteStatValue(intStat.Id, intStat.IntValue),
+                FloatStatInfo floatStat => WriteStatValue(floatStat.Id, floatStat.FloatValue),
+                _ => false
+            };
+        }
 
-                // Validate Min/Max bounds
-                if (intStat.IntValue < intStat.MinValue || intStat.IntValue > intStat.MaxValue)
-                {
-                    AppLogger.LogDebug($"ERROR: Stat {intStat.Id} value {intStat.IntValue} is out of range [{intStat.MinValue}, {intStat.MaxValue}]");
-                    return false;
-                }
+        /// <summary>
+        /// Puts a statistic's original value back into Steam's pending buffer after a batch failed,
+        /// so that the next StoreStats from any source does not commit the abandoned edit.
+        /// </summary>
+        /// <param name="stat">A statistic previously passed to <see cref="SetStatistic"/>.</param>
+        /// <returns>True if Steam took the value; it may refuse to lower an increment-only stat.</returns>
+        /// <remarks>
+        /// Not validated: going back is a decrease or a large step that the constraints forbid for edits.
+        /// Debug builds log the operation without writing to Steam.
+        /// </remarks>
+        public bool RevertStatistic(StatInfo stat) => stat switch
+        {
+            IntStatInfo intStat => WriteStatValue(intStat.Id, intStat.OriginalValue),
+            FloatStatInfo floatStat => WriteStatValue(floatStat.Id, floatStat.OriginalValue),
+            _ => false
+        };
 
-                // Validate MaxChange constraint (if specified)
-                if (intStat.MaxChange > 0)
-                {
-                    int change = Math.Abs(intStat.IntValue - intStat.OriginalValue);
-                    if (change > intStat.MaxChange)
-                    {
-                        AppLogger.LogDebug($"ERROR: Stat {intStat.Id} change {change} exceeds MaxChange {intStat.MaxChange}");
-                        return false;
-                    }
-                }
-
-                if (AppLogger.IsDebugMode)
-                {
-                    AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatistic: {intStat.Id} = {intStat.IntValue} (not actually written to Steam)");
-                    return true; // Always return success in debug mode
-                }
-
-                AppLogger.LogDebug($"GameStatsService.SetStatistic called: {intStat.Id} = {intStat.IntValue}");
-                bool success = _steamClient.SetStatValue(intStat.Id, intStat.IntValue);
-                AppLogger.LogDebug($"SetStatistic result: {success} for {intStat.Id} = {intStat.IntValue}");
-                return success;
-            }
-            else if (stat is FloatStatInfo floatStat)
+        private bool WriteStatValue(string id, int value)
+        {
+            if (AppLogger.IsDebugMode)
             {
-                // Validate IncrementOnly constraint
-                if (floatStat.IsIncrementOnly && floatStat.FloatValue < floatStat.OriginalValue)
-                {
-                    AppLogger.LogDebug($"ERROR: Cannot decrease IncrementOnly stat {floatStat.Id} from {floatStat.OriginalValue} to {floatStat.FloatValue}");
-                    return false;
-                }
-
-                // Validate Min/Max bounds
-                if (floatStat.FloatValue < floatStat.MinValue || floatStat.FloatValue > floatStat.MaxValue)
-                {
-                    AppLogger.LogDebug($"ERROR: Stat {floatStat.Id} value {floatStat.FloatValue} is out of range [{floatStat.MinValue}, {floatStat.MaxValue}]");
-                    return false;
-                }
-
-                // Validate MaxChange constraint (if specified)
-                if (floatStat.MaxChange > float.Epsilon)
-                {
-                    float change = Math.Abs(floatStat.FloatValue - floatStat.OriginalValue);
-                    if (change > floatStat.MaxChange)
-                    {
-                        AppLogger.LogDebug($"ERROR: Stat {floatStat.Id} change {change:F2} exceeds MaxChange {floatStat.MaxChange:F2}");
-                        return false;
-                    }
-                }
-
-                if (AppLogger.IsDebugMode)
-                {
-                    AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatistic: {floatStat.Id} = {floatStat.FloatValue} (not actually written to Steam)");
-                    return true; // Always return success in debug mode
-                }
-
-                AppLogger.LogDebug($"GameStatsService.SetStatistic called: {floatStat.Id} = {floatStat.FloatValue}");
-                bool success = _steamClient.SetStatValue(floatStat.Id, floatStat.FloatValue);
-                AppLogger.LogDebug($"SetStatistic result: {success} for {floatStat.Id} = {floatStat.FloatValue}");
-                return success;
+                AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatValue: {id} = {value} (not actually written to Steam)");
+                return true; // Always return success in debug mode
             }
-            return false;
+
+            bool success = _steamClient.SetStatValue(id, value);
+            AppLogger.LogDebug($"SetStatValue result: {success} for {id} = {value}");
+            return success;
+        }
+
+        private bool WriteStatValue(string id, float value)
+        {
+            if (AppLogger.IsDebugMode)
+            {
+                AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatValue: {id} = {value} (not actually written to Steam)");
+                return true; // Always return success in debug mode
+            }
+
+            bool success = _steamClient.SetStatValue(id, value);
+            AppLogger.LogDebug($"SetStatValue result: {success} for {id} = {value}");
+            return success;
         }
 
         /// <summary>
         /// Commits all pending achievement and statistic changes to Steam.
         /// Debug builds log the operation without writing to Steam.
         /// </summary>
-        /// <returns>True if the changes were stored successfully (or logged in debug mode); false otherwise.</returns>
+        /// <returns>
+        /// True if the upload was started (or logged in debug mode); false otherwise. A later refusal
+        /// by Steam's servers raises <see cref="UserStatsStoreRejected"/>.
+        /// </returns>
         /// <remarks>
         /// This method must be called after SetAchievement() or SetStatistic() to persist changes.
         /// Changes are batched locally until StoreStats() is called.
@@ -920,62 +989,18 @@ namespace RunGame.Services
         }
 
         /// <summary>
-        /// Retrieves the Steam installation path from the Windows registry.
-        /// Checks both HKLM and HKCU registry hives in 64-bit and 32-bit views.
+        /// Handles Steam's answer to a StoreStats upload and reports a refusal.
         /// </summary>
-        /// <returns>The Steam installation path, or an empty string if not found.</returns>
-        private static string GetSteamInstallPath()
+        private void OnUserStatsStored(SteamGameClient.UserStatsStored stored)
         {
-            const string subKey = @"Software\Valve\Steam";
-            
-            AppLogger.LogDebug("Searching for Steam install path in registry...");
-            
-            // Check HKLM 64-bit and 32-bit (WOW6432Node) views
-            foreach (var view in new[] { Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32 })
+            const int ResultOk = 1;
+            if (stored.GameId != (ulong)_gameId || stored.Result == ResultOk)
             {
-                try
-                {
-                    using var key = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, view).OpenSubKey(subKey);
-                    if (key != null)
-                    {
-                        var path = key.GetValue("InstallPath") as string;
-                        if (!string.IsNullOrEmpty(path))
-                        {
-                            AppLogger.LogDebug($"Found Steam install path in HKLM {view}: {path}");
-                            return path;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error reading HKLM {view}: {ex.Message}");
-                }
+                return;
             }
 
-            // Fall back to HKCU
-            foreach (var view in new[] { Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32 })
-            {
-                try
-                {
-                    using var key = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.CurrentUser, view).OpenSubKey(subKey);
-                    if (key != null)
-                    {
-                        var path = key.GetValue("InstallPath") as string;
-                        if (!string.IsNullOrEmpty(path))
-                        {
-                            AppLogger.LogDebug($"Found Steam install path in HKCU {view}: {path}");
-                            return path;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error reading HKCU {view}: {ex.Message}");
-                }
-            }
-            
-            AppLogger.LogDebug("Steam install path not found in registry");
-            return "";
+            AppLogger.LogWarning($"Steam rejected the stored changes for game {_gameId} (result {stored.Result})");
+            UserStatsStoreRejected?.Invoke(this, new UserStatsStoreRejectedEventArgs(stored.Result));
         }
     }
 
@@ -990,7 +1015,7 @@ namespace RunGame.Services
         public ulong GameId { get; set; }
 
         /// <summary>
-        /// Gets or sets the result code from Steam (0 = success, non-zero = error).
+        /// Gets or sets Steam's EResult code (1 = success, anything else = error).
         /// </summary>
         public int Result { get; set; }
 
@@ -998,6 +1023,18 @@ namespace RunGame.Services
         /// Gets or sets the Steam user ID for which stats were received.
         /// </summary>
         public ulong UserId { get; set; }
+    }
+
+    /// <summary>
+    /// Event arguments for the UserStatsStoreRejected event.
+    /// </summary>
+    public class UserStatsStoreRejectedEventArgs(int result) : EventArgs
+    {
+        /// <summary>
+        /// Gets Steam's EResult code. 8 (InvalidParam) means one or more stats broke a constraint
+        /// and were put back to their previous values.
+        /// </summary>
+        public int Result { get; } = result;
     }
 
     /// <summary>
@@ -1029,6 +1066,11 @@ namespace RunGame.Services
         /// Average rate statistic (computed from two values).
         /// </summary>
         AverageRate = 3,
+
+        /// <summary>
+        /// Alias for AverageRate (the spelling Steam writes in schema files).
+        /// </summary>
+        AvgRate = AverageRate,
 
         /// <summary>
         /// Achievement container (contains "bits" sections with individual achievements).

@@ -2215,7 +2215,7 @@ namespace RunGame
         {
             // The constructor acquires the Steam pipe and global user handle before it decides
             // whether Initialized is true, and Dispose is the only thing that gives them back
-            // (there is no finalizer). Falling through to the modern client without disposing
+            // (there is no finalizer). Falling through without disposing
             // leaked both for the life of the process.
             SteamGameClient? legacyClient = null;
             try
@@ -2242,35 +2242,8 @@ namespace RunGame
                 legacyClient?.Dispose();
             }
 
-            ModernSteamClient? modernClient = null;
-            try
-            {
-                AppLogger.LogDebug("Falling back to ModernSteamClient (limited functionality)...");
-                modernClient = new ModernSteamClient(gameId);
-
-                if (modernClient.Initialized)
-                {
-                    AppLogger.LogDebug("ModernSteamClient initialized successfully (but cannot simulate game execution)");
-                    var initialized = modernClient;
-                    modernClient = null; // ownership transfers to the caller
-                    return initialized;
-                }
-
-                AppLogger.LogDebug("ModernSteamClient failed to initialize, disposing...");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"ModernSteamClient creation failed: {ex.Message}");
-            }
-            finally
-            {
-                // Shuts the native API down even when only SteamAPI_InitFlat got as far as
-                // succeeding, so the retry below does not re-init an already-initialized API.
-                modernClient?.Dispose();
-            }
-
-            AppLogger.LogDebug("Both Steam clients failed, creating non-functional ModernSteamClient for compatibility");
-            return new ModernSteamClient(gameId);
+            AppLogger.LogWarning("Steam is not available; achievements and statistics cannot be loaded");
+            return new UnavailableSteamClient();
         }
     }
 }
