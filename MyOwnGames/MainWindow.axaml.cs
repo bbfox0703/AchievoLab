@@ -13,7 +13,6 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 using CommonUtilities;
 using MyOwnGames.Services;
 
@@ -25,11 +24,17 @@ namespace MyOwnGames
         private List<GameEntry> AllGameItems { get; } = new();
         private readonly SharedImageService _imageService;
         private readonly GameDataService _dataService = new();
-        private readonly Action<string> _logHandler;
         private SteamApiService? _steamService;
         private bool _isShuttingDown = false;
         private CancellationTokenSource? _cancellationTokenSource;
         private CancellationTokenSource _sequentialLoadCts = new();
+
+        // Held by whatever is changing the game list or its language: the startup load, a language
+        // switch or a scan. They must not overlap.
+        private readonly SemaphoreSlim _listGate = new(1, 1);
+
+        // The running scan, without the UI work around it, so that closing can wait for its last save.
+        private Task _scanTask = Task.CompletedTask;
         private DispatcherTimer? _searchDebounceTimer;
         private DispatcherTimer? _cdnStatsTimer;
         private WindowPlacementManager? _placementManager;
@@ -55,7 +60,11 @@ namespace MyOwnGames
                     _isLoading = value;
                     OnPropertyChanged();
                     IsProgressVisible = value;
-                    if (value) ProgressPercentText = "";
+                    if (value)
+                    {
+                        IsProgressIndeterminate = true;
+                        ProgressPercentText = "";
+                    }
                 }
             }
         }
@@ -64,7 +73,24 @@ namespace MyOwnGames
         public double ProgressValue
         {
             get => _progressValue;
-            set { if (Math.Abs(_progressValue - value) > double.Epsilon) { _progressValue = value; OnPropertyChanged(); ProgressPercentText = $"{(int)_progressValue}%"; } }
+            set { if (Math.Abs(_progressValue - value) > double.Epsilon) { _progressValue = value; OnPropertyChanged(); } }
+        }
+
+        // A scan reports 10 and then waits for Steam; from 30 on it counts games.
+        private const double FirstCountedProgress = 30;
+
+        private bool _isProgressIndeterminate = true;
+        public bool IsProgressIndeterminate
+        {
+            get => _isProgressIndeterminate;
+            set { if (_isProgressIndeterminate != value) { _isProgressIndeterminate = value; OnPropertyChanged(); } }
+        }
+
+        private void ReportProgress(double value)
+        {
+            ProgressValue = value;
+            IsProgressIndeterminate = value < FirstCountedProgress;
+            ProgressPercentText = IsProgressIndeterminate ? "" : $"{(int)value}%";
         }
 
         private bool _isProgressVisible;
@@ -97,11 +123,6 @@ namespace MyOwnGames
             }
         }
 
-        public void AppendLog(string message)
-        {
-            // NO-OP: UI log removed, AppLogger handles all logging at source
-        }
-
         private static string GetDefaultLanguage()
         {
             var culture = CultureInfo.CurrentCulture.Name;
@@ -129,7 +150,7 @@ namespace MyOwnGames
             {
                 LanguageComboBox.Items.Remove(detectedItem);
                 LanguageComboBox.Items.Insert(0, detectedItem);
-                AppendLog($"Moved detected language '{_detectedLanguage}' to first position, but defaulting to English");
+                AppLogger.LogDebug($"Moved detected language '{_detectedLanguage}' to first position, but defaulting to English");
             }
         }
 
@@ -159,15 +180,13 @@ namespace MyOwnGames
                 LanguageComboBox.SelectedItem = defaultItem;
             }
 
-            _logHandler = msg => { };
-
             // Subscribe to image download completion events
             _imageService.ImageDownloadCompleted += OnImageDownloadCompleted;
 
             // Initialize image service with default language
             var initialLanguage = GetCurrentLanguage();
             _ = _imageService.SetLanguage(initialLanguage);
-            AppendLog($"Initialized with language: {initialLanguage}");
+            AppLogger.LogDebug($"Initialized with language: {initialLanguage}");
 
             // Initialize CDN statistics timer (updates every 2 seconds)
             _cdnStatsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -222,11 +241,8 @@ namespace MyOwnGames
                     var gameEntry = AllGameItems.FirstOrDefault(g => g.AppId == appId);
                     if (gameEntry != null && !string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
                     {
-                        var fileUri = new Uri(imagePath).AbsoluteUri;
-                        if (gameEntry.IconUri == fileUri) return;
-
-                        gameEntry.IconUri = fileUri;
-                        AppLogger.LogDebug($"Updated UI for downloaded image {appId}: {fileUri}");
+                        gameEntry.TrySetCover(imagePath,
+                            ImageLoadingHelper.DetermineLanguageFromPath(imagePath, gameEntry.CurrentLanguage));
                     }
                 }
                 catch when (_isShuttingDown)
@@ -244,103 +260,70 @@ namespace MyOwnGames
         {
             try
             {
-                await Task.Run(() =>
-                {
-                    var imageFailureService = new ImageFailureTrackingService();
-                });
+                await Task.Run(() => new ImageFailureTrackingService().CleanupOldRecords());
             }
             catch (Exception ex)
             {
-                AppendLog($"Error cleaning up old failed download records: {ex.Message}");
+                AppLogger.LogError("Error cleaning up old failed download records", ex);
             }
         }
 
         private async Task LoadSavedGamesAsync()
         {
+            await _listGate.WaitAsync();
             IsLoading = true;
             try
             {
-                AppendLog("Loading saved games...");
                 StatusText = "Loading saved games...";
-                var enteredId = SteamIdBox.Text?.Trim() ?? string.Empty;
-                await EnsureSteamIdHashConsistencyAsync(enteredId);
 
-                var savedGamesWithLanguages = await _dataService.LoadGamesWithLanguagesAsync();
-                var currentLanguage = GetCurrentLanguage();
+                var savedGames = await _dataService.LoadGamesWithLanguagesAsync();
+                var exportInfo = await _dataService.GetExportInfoAsync();
+                var currentLanguage = _imageService.GetCurrentLanguage();
 
-                await _imageService.SetLanguage(currentLanguage);
-
-                GameItems.Clear();
                 AllGameItems.Clear();
+                AllGameItems.AddRange(await Task.Run(() => savedGames.ConvertAll(game => CreateEntry(game, currentLanguage))));
 
-                var entries = await Task.Run(() =>
-                {
-                    var list = new List<GameEntry>(savedGamesWithLanguages.Count);
-                    foreach (var game in savedGamesWithLanguages)
-                    {
-                        list.Add(new GameEntry
-                        {
-                            AppId = game.AppId,
-                            NameEn = game.NameEn,
-                            LocalizedNames = new Dictionary<string, string>(game.LocalizedNames),
-                            CurrentLanguage = currentLanguage,
-                            IconUri = ImageLoadingHelper.GetNoIconPath()
-                        });
-                    }
-                    return list;
-                });
-
-                foreach (var entry in entries)
-                {
-                    GameItems.Add(entry);
-                    AllGameItems.Add(entry);
-                }
+                // Honours a keyword that was typed while loading. Sets its own status, so ours comes after.
+                FilterGameItems(KeywordBox.Text?.Trim());
 
                 GamesScrollViewer.InvalidateMeasure();
                 GamesScrollViewer.InvalidateArrange();
 
-                StartSequentialImageLoading();
-
-                var exportInfo = await _dataService.GetExportInfoAsync();
-                if (exportInfo != null)
-                {
-                    StatusText = $"Loaded {savedGamesWithLanguages.Count} saved games (exported: {exportInfo.ExportDate:yyyy-MM-dd}, language: {exportInfo.Language})";
-                }
-                else
-                {
-                    StatusText = "Ready. Enter Steam API Key and SteamID to fetch your games.";
-                }
-
-                AppendLog($"Loaded {savedGamesWithLanguages.Count} saved games from {_dataService.GetXmlFilePath()}");
+                StatusText = GameExportInfo.DescribeSavedGames(savedGames.Count, exportInfo);
+                AppLogger.LogDebug($"Loaded {savedGames.Count} saved games from {_dataService.GetXmlFilePath()}");
             }
             catch (Exception ex)
             {
                 StatusText = $"Error loading saved games: {ex.Message}";
-                AppendLog($"Error loading saved games: {ex.Message}");
+                AppLogger.LogError("Error loading saved games", ex);
             }
             finally
             {
                 IsLoading = false;
+                _listGate.Release();
             }
+
+            await RefreshCoversAsync();
         }
 
-        private async Task EnsureSteamIdHashConsistencyAsync(string steamId64)
+        private static GameEntry CreateEntry(MultiLanguageGameData game, string currentLanguage) => new()
         {
-            if (string.IsNullOrWhiteSpace(steamId64))
-                return;
+            AppId = game.AppId,
+            NameEn = game.NameEn,
+            LocalizedNames = new Dictionary<string, string>(game.LocalizedNames),
+            CurrentLanguage = currentLanguage,
+            IconUri = ImageLoadingHelper.GetNoIconPath()
+        };
 
-            var exportInfo = await _dataService.GetExportInfoAsync();
-            if (exportInfo != null && !string.IsNullOrEmpty(exportInfo.SteamIdHash))
+        /// <summary>
+        /// Adds a game to the list, and to the grid if the keyword search shows it.
+        /// </summary>
+        private void AddEntry(GameEntry entry)
+        {
+            AllGameItems.Add(entry);
+            if (entry.MatchesKeyword(KeywordBox.Text?.Trim()))
             {
-                var currentHash = _dataService.GetSteamIdHash(steamId64);
-                if (!string.Equals(currentHash, exportInfo.SteamIdHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    _dataService.ClearGameData();
-                    _imageService.ClearCache();
-                    GameItems.Clear();
-                    AllGameItems.Clear();
-                    AppendLog("SteamID changed, cleared previous data and image cache.");
-                }
+                GameItems.Add(entry);
             }
         }
 
@@ -361,293 +344,148 @@ namespace MyOwnGames
                 return;
             }
 
-            SetControlsEnabledState(false);
-            await EnsureSteamIdHashConsistencyAsync(steamId64!);
-
-            string? xmlPath = null;
-            SteamApiService? steamService = null;
-
             // Round-scoped state. Everything below belongs to THIS run: an older run that is still
-            // unwinding (its cancellation only takes effect when the current rate-limiter wait
-            // ends) must not tear down the run that replaced it.
+            // unwinding must not tear down the run that replaced it. Published before Stop is
+            // enabled, or an early Stop would cancel nothing and leave this run unstoppable.
             var cts = new CancellationTokenSource();
             var previousCts = Interlocked.Exchange(ref _cancellationTokenSource, cts);
             previousCts?.Cancel();
             previousCts?.Dispose();
             var cancellationToken = cts.Token;
 
+            SetControlsEnabledState(false);
+
+            SteamApiService? steamService = null;
+            string? backupPath = null;
+            string finalStatus;
+            bool gateHeld = false;
+
             try
             {
-                var selectedLanguage = _defaultLanguage;
-                if (LanguageComboBox.SelectedItem is ComboBoxItem selectedItem)
-                {
-                    selectedLanguage = selectedItem.Content?.ToString() ?? _defaultLanguage;
-                }
+                // The startup load or a language switch may still be running.
+                await _listGate.WaitAsync(cancellationToken);
+                gateHeld = true;
 
-                AppendLog($"Starting complete game scan for language: {selectedLanguage}...");
+                // Covers and localized names come from the same Store API, and the scan needs its
+                // whole quota. The covers continue once the scan has ended.
+                _sequentialLoadCts.Cancel();
+
+                var selectedLanguage = GetCurrentLanguage();
+                AppLogger.LogDebug($"Starting complete game scan for {selectedLanguage}, {AllGameItems.Count} games in the list");
+
                 IsLoading = true;
+                ReportProgress(0);
                 StatusText = $"Scanning all games for {selectedLanguage} language data...";
-                ProgressValue = 0;
-
-                AppendLog($"Current games in list: {GameItems.Count}. Checking all games for {selectedLanguage} data.");
-
-                var progress = new Progress<double>(value =>
-                {
-                    ProgressValue = value;
-                });
-
-                var existingGamesData = await _dataService.LoadGamesWithLanguagesAsync();
-                var existingLocalizedNames = new Dictionary<int, string>();
-                var skipAppIds = new HashSet<int>();
-                var gamesMissingEnglishNames = new HashSet<int>();
-
-                StatusText = $"Preparing existing game data ({existingGamesData.Count} entries)...";
-                await Task.Run(() =>
-                {
-                    foreach (var game in existingGamesData)
-                    {
-                        if (string.IsNullOrEmpty(game.NameEn))
-                        {
-                            gamesMissingEnglishNames.Add(game.AppId);
-                            AppendLog($"Game {game.AppId} missing English name, will force English data update");
-                        }
-
-                        if (game.LocalizedNames != null && game.LocalizedNames.TryGetValue(selectedLanguage, out var name) &&
-                            !string.IsNullOrEmpty(name))
-                        {
-                            existingLocalizedNames[game.AppId] = name;
-                            skipAppIds.Add(game.AppId);
-                        }
-                    }
-                }, cancellationToken);
-
-                bool needsEnglishUpdate = selectedLanguage != "english" &&
-                                        (existingGamesData.Count == 0 || gamesMissingEnglishNames.Count > 0);
 
                 steamService = new SteamApiService(apiKey!);
                 _steamService = steamService; // so shutdown can dispose whatever run is current
 
-                if (needsEnglishUpdate)
+                var scanner = new GameListScanner(_dataService, steamService)
                 {
-                    AppendLog($"Found {gamesMissingEnglishNames.Count} games missing English names. Forcing English data update first...");
-                    StatusText = "First updating English game names (required for localization)...";
-                    var englishBatchBuffer = new List<SteamGame>();
-                    const int batchSize = 100;
-
-                    var englishTotal = await steamService.GetOwnedGamesAsync(steamId64!, "english", async englishGame =>
+                    Progress = new Progress<double>(ReportProgress),
+                    StatusChanged = status => Dispatcher.UIThread.Post(() => StatusText = status),
+                    GameRetrieved = game => RunOnUIThreadAsync(() => ShowRetrievedGame(game, selectedLanguage), cancellationToken),
+                    OtherAccountArchived = path => RunOnUIThreadAsync(() =>
                     {
-                        if (gamesMissingEnglishNames.Contains(englishGame.AppId) || existingGamesData.Count == 0)
-                        {
-                            englishBatchBuffer.Add(englishGame);
-                            AppendLog($"Queued English data for {englishGame.AppId} - {englishGame.NameEn}");
+                        backupPath = path;
+                        GameItems.Clear();
+                        AllGameItems.Clear();
+                    }, cancellationToken)
+                };
 
-                            if (englishBatchBuffer.Count >= batchSize)
-                            {
-                                await _dataService.AppendGamesAsync(englishBatchBuffer, steamId64!, apiKey!, "english");
-                                AppendLog($"Saved batch of {englishBatchBuffer.Count} English games");
-                                englishBatchBuffer.Clear();
-                            }
-                        }
-                    }, progress, existingAppIds: null, existingLocalizedNames: null, cancellationToken);
+                // On the thread pool, so that its last save does not depend on the UI thread, which
+                // may be blocked waiting for exactly that while Windows shuts down.
+                var scan = Task.Run(() => scanner.RunAsync(steamId64!, apiKey!, selectedLanguage, cancellationToken));
+                _scanTask = scan;
+                var result = await scan;
 
-                    if (englishBatchBuffer.Count > 0)
+                foreach (var game in result.AlreadyNamed)
+                {
+                    var entry = AllGameItems.FirstOrDefault(g => g.AppId == game.AppId);
+                    if (entry == null)
                     {
-                        await _dataService.AppendGamesAsync(englishBatchBuffer, steamId64!, apiKey!, "english");
-                        AppendLog($"Saved final batch of {englishBatchBuffer.Count} English games");
-                        englishBatchBuffer.Clear();
+                        AddEntry(CreateEntry(game, selectedLanguage));
                     }
-
-                    existingGamesData = await _dataService.LoadGamesWithLanguagesAsync();
-                    existingLocalizedNames.Clear();
-                    gamesMissingEnglishNames.Clear();
-
-                    await Task.Run(() =>
+                    else
                     {
-                        foreach (var game in existingGamesData)
-                        {
-                            if (game.LocalizedNames != null && game.LocalizedNames.TryGetValue(selectedLanguage, out var name) &&
-                                !string.IsNullOrEmpty(name))
-                            {
-                                existingLocalizedNames[game.AppId] = name;
-                                skipAppIds.Add(game.AppId);
-                            }
-                        }
-                    }, cancellationToken);
-                }
-
-                StatusText = selectedLanguage == "english"
-                    ? "Scanning all games..."
-                    : $"Scanning all games for {selectedLanguage} language data (this will be slower to avoid Steam API rate limits)...";
-
-                var languageBatchBuffer = new List<SteamGame>();
-                const int languageBatchSize = 100;
-
-                var total = await steamService.GetOwnedGamesAsync(steamId64!, selectedLanguage, async game =>
-                {
-                    var shouldSkip = skipAppIds.Contains(game.AppId);
-                    var existingGameData = existingGamesData.FirstOrDefault(g => g.AppId == game.AppId);
-                    var hasLanguageData = existingGameData?.LocalizedNames?.ContainsKey(selectedLanguage) == true &&
-                                         !string.IsNullOrEmpty(existingGameData.LocalizedNames[selectedLanguage]);
-
-                    AppendLog($"Processing game {game.AppId} - {game.NameEn} ({selectedLanguage}){(hasLanguageData ? " [updating]" : " [new data]")}");
-
-                    // ObservableCollection + bound-property mutations must run on the UI
-                    // thread; in-progress awaits inside SteamApiService capture the
-                    // dispatcher context today, but defensively marshal here so a future
-                    // ConfigureAwait(false) cannot silently break the binding system.
-                    await Dispatcher.UIThread.InvokeAsync(() =>
-                    {
-                        var existingEntry = AllGameItems.FirstOrDefault(g => g.AppId == game.AppId);
-
-                        if (existingEntry != null)
-                        {
-                            existingEntry.NameEn = game.NameEn;
-                            existingEntry.SetLocalizedName(selectedLanguage, game.NameLocalized);
-                            existingEntry.CurrentLanguage = selectedLanguage;
-                            AppendLog($"Updated UI entry: {game.AppId} - {game.NameEn}");
-                        }
-                        else
-                        {
-                            var newEntry = new GameEntry
-                            {
-                                AppId = game.AppId,
-                                NameEn = game.NameEn,
-                                CurrentLanguage = selectedLanguage,
-                                IconUri = ImageLoadingHelper.GetNoIconPath()
-                            };
-
-                            newEntry.SetLocalizedName(selectedLanguage, game.NameLocalized);
-
-                            GameItems.Add(newEntry);
-                            AllGameItems.Add(newEntry);
-                            AppendLog($"Added new game: {game.AppId} - {game.NameEn} ({selectedLanguage})");
-                        }
-                    });
-
-                    // An unresolved localized name is only good enough to display. Persisting the
-                    // English fallback as Name_{language} would make this game look done on the
-                    // next run, so it would be skipped and never retried.
-                    if (!shouldSkip && game.LocalizedNameResolved)
-                    {
-                        languageBatchBuffer.Add(game);
-
-                        if (languageBatchBuffer.Count >= languageBatchSize)
-                        {
-                            await _dataService.AppendGamesAsync(languageBatchBuffer, steamId64!, apiKey!, selectedLanguage);
-                            AppendLog($"Saved batch of {languageBatchBuffer.Count} {selectedLanguage} games");
-                            languageBatchBuffer.Clear();
-                        }
-                    }
-                }, progress, skipAppIds, existingLocalizedNames, cancellationToken);
-
-                if (languageBatchBuffer.Count > 0)
-                {
-                    await _dataService.AppendGamesAsync(languageBatchBuffer, steamId64!, apiKey!, selectedLanguage);
-                    AppendLog($"Saved final batch of {languageBatchBuffer.Count} {selectedLanguage} games");
-                    languageBatchBuffer.Clear();
-                }
-
-                xmlPath = _dataService.GetXmlFilePath();
-
-                AppendLog($"Processing {skipAppIds.Count} games with existing {selectedLanguage} data...");
-                foreach (var skippedAppId in skipAppIds)
-                {
-                    try
-                    {
-                        var existingGameData = existingGamesData.FirstOrDefault(g => g.AppId == skippedAppId);
-                        if (existingGameData != null && existingGameData.LocalizedNames != null &&
-                            existingGameData.LocalizedNames.TryGetValue(selectedLanguage, out var localizedName))
-                        {
-                            var existingEntry = AllGameItems.FirstOrDefault(g => g.AppId == skippedAppId);
-
-                            if (existingEntry != null)
-                            {
-                                existingEntry.SetLocalizedName(selectedLanguage, localizedName);
-                                existingEntry.CurrentLanguage = selectedLanguage;
-                                AppendLog($"Updated existing UI entry for game {skippedAppId} ({selectedLanguage})");
-                            }
-                            else
-                            {
-                                var newEntry = new GameEntry
-                                {
-                                    AppId = skippedAppId,
-                                    NameEn = existingGameData.NameEn ?? skippedAppId.ToString(),
-                                    CurrentLanguage = selectedLanguage,
-                                    IconUri = ImageLoadingHelper.GetNoIconPath()
-                                };
-
-                                newEntry.SetLocalizedName(selectedLanguage, localizedName);
-
-                                GameItems.Add(newEntry);
-                                AllGameItems.Add(newEntry);
-
-                                AppendLog($"Added UI entry for skipped game {skippedAppId} ({selectedLanguage})");
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        AppendLog($"Error processing skipped game {skippedAppId}: {ex.Message}");
+                        entry.SetLocalizedName(selectedLanguage, game.LocalizedNames[selectedLanguage]);
+                        entry.CurrentLanguage = selectedLanguage;
                     }
                 }
 
-                var currentTotalCount = GameItems.Count;
-                if (currentTotalCount < total)
-                {
-                    await _dataService.UpdateRemainingCountAsync(total - currentTotalCount);
-                }
-                else
-                {
-                    await _dataService.UpdateRemainingCountAsync(0);
-                }
-
-                StatusText = $"Completed full scan: {total} games processed with {selectedLanguage} data. Current list: {GameItems.Count} games. Saved to {xmlPath}";
-                AppendLog($"Full language scan complete - Total games: {total}, All games now have {selectedLanguage} data, Current display: {GameItems.Count} games, saved to {xmlPath}");
-
-                StartSequentialImageLoading();
+                finalStatus = result.Total == 0
+                    ? "Steam returned no games. Check the SteamID, and that \"Game details\" is public in the profile's privacy settings. The saved list was not changed."
+                    : $"Completed full scan: {result.Total} games processed with {selectedLanguage} data. Current list: {AllGameItems.Count} games. Saved to {_dataService.GetXmlFilePath()}";
+                AppLogger.LogDebug(finalStatus);
             }
             catch (OperationCanceledException)
             {
-                StatusText = "Operation was cancelled.";
-                AppendLog("Game retrieval was cancelled.");
-            }
-            catch (ArgumentException ex)
-            {
-                StatusText = "Error: " + ex.Message;
-                AppendLog($"Validation error: {ex.Message}");
+                finalStatus = "Operation was cancelled.";
+                AppLogger.LogDebug("Game retrieval was cancelled.");
             }
             catch (Exception ex)
             {
-                StatusText = "Error: " + ex.Message;
-                AppendLog($"Error retrieving games: {ex.Message}");
+                finalStatus = "Error: " + ex.Message;
+                AppLogger.LogError("Error retrieving games", ex);
             }
-            finally
+
+            if (backupPath != null)
             {
-                try
-                {
-                    steamService?.Dispose();
-                    // Clear the shared field only if it still points at this run's service.
-                    Interlocked.CompareExchange(ref _steamService, null, steamService);
-                }
-                catch (Exception ex) when (_isShuttingDown)
-                {
-                    AppLogger.LogDebug($"Ignored exception during shutdown: {ex.Message}");
-                }
+                finalStatus += $" The previous account's list was kept as {Path.GetFileName(backupPath)}.";
+            }
 
-                // A superseded run must leave the UI alone — the run that replaced it owns the
-                // progress bar and the enabled state of the buttons.
-                if (ReferenceEquals(Volatile.Read(ref _cancellationTokenSource), cts))
-                {
-                    IsLoading = false;
-                    ProgressValue = 100;
+            if (gateHeld)
+            {
+                _listGate.Release();
+            }
 
-                    SetControlsEnabledState(true);
+            steamService?.Dispose();
+            // Clear the shared field only if it still points at this run's service.
+            Interlocked.CompareExchange(ref _steamService, null, steamService);
 
-                    if (!_isShuttingDown)
-                    {
-                        AppendLog("Finished retrieving games.");
-                    }
-                }
+            // A superseded run must leave the UI alone — the run that replaced it owns the
+            // progress bar and the enabled state of the buttons.
+            if (_isShuttingDown || !ReferenceEquals(Volatile.Read(ref _cancellationTokenSource), cts))
+                return;
+
+            IsLoading = false;
+            SetControlsEnabledState(true);
+
+            // Names that arrived during the run may match the keyword now, or no longer.
+            var keyword = KeywordBox.Text?.Trim();
+            if (!string.IsNullOrWhiteSpace(keyword))
+            {
+                FilterGameItems(keyword);
+            }
+            StatusText = finalStatus;
+
+            // However the run ended, the games it added still need their covers.
+            await RefreshCoversAsync();
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/> on the UI thread. Cancelling ends the wait even while the
+        /// UI thread is blocked.
+        /// </summary>
+        private static Task RunOnUIThreadAsync(Action action, CancellationToken cancellationToken) =>
+            Dispatcher.UIThread.InvokeAsync(action).GetTask().WaitAsync(cancellationToken);
+
+        private void ShowRetrievedGame(SteamGame game, string language)
+        {
+            var entry = AllGameItems.FirstOrDefault(g => g.AppId == game.AppId);
+            var isNew = entry == null;
+
+            entry ??= new GameEntry { AppId = game.AppId, IconUri = ImageLoadingHelper.GetNoIconPath() };
+            entry.NameEn = game.NameEn ?? "";
+            entry.CurrentLanguage = language;
+            if (game.LocalizedNameResolved)
+            {
+                entry.SetLocalizedName(language, game.NameLocalized);
+            }
+
+            if (isNew)
+            {
+                AddEntry(entry);
             }
         }
 
@@ -676,11 +514,11 @@ namespace MyOwnGames
         {
             _cancellationTokenSource?.Cancel();
             StatusText = "Cancelling...";
-            AppendLog("Get Game List operation cancelled by user.");
+            AppLogger.LogDebug("Get Game List operation cancelled by user.");
 
             // Deliberately not re-enabling the controls here. The run is still unwinding; letting
             // the user start a second run now would leave two runs writing the same XML, and the
-            // first one's finally would tear down the second. GetGamesButton_Click's finally
+            // first one would tear down the second. The end of GetGamesButton_Click
             // re-enables them once this run has actually stopped.
             StopButton.IsEnabled = false;
         }
@@ -730,29 +568,17 @@ namespace MyOwnGames
 
         private void FilterGameItems(string? keyword)
         {
-            if (string.IsNullOrWhiteSpace(keyword))
-            {
-                GameItems.Clear();
-                foreach (var item in AllGameItems)
-                    GameItems.Add(item);
-
-                StatusText = $"Showing {AllGameItems.Count} game(s).";
-                return;
-            }
-
-            var filtered = AllGameItems.Where(g =>
-                (!string.IsNullOrEmpty(g.NameLocalized) && g.NameLocalized.Contains(keyword, StringComparison.OrdinalIgnoreCase)) ||
-                (!string.IsNullOrEmpty(g.NameEn) && g.NameEn.Contains(keyword, StringComparison.OrdinalIgnoreCase)) ||
-                g.AppId.ToString().Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                .ToList();
+            var shown = AllGameItems.Where(g => g.MatchesKeyword(keyword)).ToList();
 
             GameItems.Clear();
-            foreach (var item in filtered)
+            foreach (var item in shown)
                 GameItems.Add(item);
 
-            StatusText = filtered.Count > 0
-                ? $"Found {filtered.Count} result(s) for \"{keyword}\"."
-                : $"No results found for \"{keyword}\".";
+            StatusText = string.IsNullOrWhiteSpace(keyword)
+                ? $"Showing {shown.Count} game(s)."
+                : shown.Count > 0
+                    ? $"Found {shown.Count} result(s) for \"{keyword}\"."
+                    : $"No results found for \"{keyword}\".";
         }
 
         private void OnWindowKeyDown(object? sender, KeyEventArgs e)
@@ -790,212 +616,78 @@ namespace MyOwnGames
             }
         }
 
+        /// <summary>
+        /// Brings the covers in line with the selected language and loads the missing ones.
+        /// </summary>
+        private async Task RefreshCoversAsync()
+        {
+            // A switch ends in loading the covers itself.
+            if (!_isShuttingDown && !await ApplySelectedLanguageAsync())
+            {
+                StartSequentialImageLoading();
+            }
+        }
+
         private async void StartSequentialImageLoading()
         {
             try
             {
+                if (_isShuttingDown) return;
+
                 var oldCts = _sequentialLoadCts;
                 _sequentialLoadCts = new CancellationTokenSource();
                 oldCts.Cancel();
                 oldCts.Dispose();
 
                 var ct = _sequentialLoadCts.Token;
-                var currentLanguage = GetCurrentLanguage();
+                var entries = AllGameItems.ToList();
 
-#if DEBUG
-                AppLogger.LogDebug($"StartSequentialImageLoading: TWO-PHASE loading for {AllGameItems.Count} games in {currentLanguage}");
-#endif
+                // PHASE 1: Instant load of cached images only, in English where the language has none
+                var missing = new List<GameEntry>();
+                var showingEnglish = new List<GameEntry>();
 
-                // PHASE 1: Instant load of cached images only
-                var gamesNeedingEnglish = new List<GameEntry>();
-                var gamesNeedingTarget = new List<GameEntry>();
-                bool isEnglish = string.Equals(currentLanguage, "english", StringComparison.OrdinalIgnoreCase);
-                const int phase1BatchSize = 50;
-
-                for (int i = 0; i < AllGameItems.Count; i += phase1BatchSize)
+                foreach (var batch in entries.Chunk(50))
                 {
-                    try
+                    foreach (var entry in batch)
                     {
-                        if (ct.IsCancellationRequested)
-                            break;
-
-                        int loggedCount = 0;
-                        for (int j = 0; j < phase1BatchSize && (i + j) < AllGameItems.Count; j++)
+                        switch (entry.ShowCachedCover((appId, language) => _imageService.TryGetCachedPath(appId, language)))
                         {
-                            var entry = AllGameItems[i + j];
-                            if (ImageLoadingHelper.IsNoIcon(entry.IconUri))
-                            {
-                                string? cachedPath = _imageService.TryGetCachedPath(entry.AppId, currentLanguage, checkEnglishFallback: false);
-
-                                if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
-                                {
-                                    var uri = new Uri(cachedPath).AbsoluteUri;
-                                    if (i == 0 && loggedCount < 3)
-                                    {
-                                        AppLogger.LogDebug($"Phase 1 image found: AppId={entry.AppId}, path={cachedPath}, uri={uri}");
-                                        loggedCount++;
-                                    }
-                                    Dispatcher.UIThread.Post(() => entry.IconUri = uri);
-                                }
-                                else if (!isEnglish)
-                                {
-                                    cachedPath = _imageService.TryGetCachedPath(entry.AppId, "english", checkEnglishFallback: false);
-
-                                    if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
-                                    {
-                                        var uri = new Uri(cachedPath).AbsoluteUri;
-                                        Dispatcher.UIThread.Post(() => entry.IconUri = uri);
-                                        gamesNeedingTarget.Add(entry);
-                                    }
-                                    else
-                                    {
-                                        gamesNeedingEnglish.Add(entry);
-                                    }
-                                }
-                                else
-                                {
-                                    gamesNeedingEnglish.Add(entry);
-                                }
-                            }
+                            case CoverNeed.Missing: missing.Add(entry); break;
+                            case CoverNeed.Upgrade: showingEnglish.Add(entry); break;
                         }
+                    }
 
-                        await Task.Delay(1, ct);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogDebug($"Phase 1 error at batch {i}: {ex}");
-                    }
+                    await Task.Delay(1, ct);
                 }
 
-                AppLogger.LogDebug($"Phase 1 complete. Total: {AllGameItems.Count}, Need English: {gamesNeedingEnglish.Count}, Need target: {gamesNeedingTarget.Count}");
+                AppLogger.LogDebug($"Phase 1 complete. Total: {entries.Count}, without cover: {missing.Count}, showing English: {showingEnglish.Count}");
 
+                // PHASE 2: Games without any cover. Each gets the selected language, or English
+                // when there is none, so nothing is left to do for them afterwards.
+                await LoadCoversAsync(missing, batchSize: 5, pauseMs: 50, ct);
 
-                // PHASE 2: Fast download of English fallback
-                const int phase2BatchSize = 5;
+                // PHASE 3: Games that already show English, so these can wait
+                await LoadCoversAsync(showingEnglish, batchSize: 3, pauseMs: 100, ct);
 
-                for (int i = 0; i < gamesNeedingEnglish.Count; i += phase2BatchSize)
-                {
-                    try
-                    {
-                        if (ct.IsCancellationRequested)
-                        {
-#if DEBUG
-                            AppLogger.LogDebug($"Phase 2 cancelled at {i}/{gamesNeedingEnglish.Count}");
-#endif
-                            break;
-                        }
-
-                        var phase2Tasks = new List<Task>();
-                        for (int j = 0; j < phase2BatchSize && (i + j) < gamesNeedingEnglish.Count; j++)
-                        {
-                            var entry = gamesNeedingEnglish[i + j];
-                            var tcs = new TaskCompletionSource<bool>();
-                            Dispatcher.UIThread.Post(async () =>
-                            {
-                                try
-                                {
-                                    await entry.LoadCoverAsync(_imageService);
-                                    tcs.TrySetResult(true);
-                                }
-                                catch (Exception ex)
-                                {
-                                    tcs.TrySetException(ex);
-                                }
-                            });
-                            phase2Tasks.Add(tcs.Task);
-
-                            if (!isEnglish)
-                            {
-                                gamesNeedingTarget.Add(entry);
-                            }
-                        }
-
-                        if (phase2Tasks.Count > 0)
-                        {
-                            await Task.WhenAll(phase2Tasks);
-                        }
-
-                        await Task.Delay(50, ct);
-                    }
-                    catch (OperationCanceledException) { break; }
-#if DEBUG
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogDebug($"Phase 2 error at {i}: {ex.Message}");
-                    }
-#else
-                    catch { }
-#endif
-                }
-
-#if DEBUG
-                AppLogger.LogDebug($"Phase 2 complete. Now downloading target language for {gamesNeedingTarget.Count} games.");
-#endif
-
-                // PHASE 3: Slow download of target language
-                if (!isEnglish)
-                {
-                    const int phase3BatchSize = 3;
-
-                    for (int i = 0; i < gamesNeedingTarget.Count; i += phase3BatchSize)
-                    {
-                        try
-                        {
-                            if (ct.IsCancellationRequested)
-                            {
-#if DEBUG
-                                AppLogger.LogDebug($"Phase 3 cancelled at {i}/{gamesNeedingTarget.Count}");
-#endif
-                                break;
-                            }
-
-                            var phase3Tasks = new List<Task>();
-                            for (int j = 0; j < phase3BatchSize && (i + j) < gamesNeedingTarget.Count; j++)
-                            {
-                                var entry = gamesNeedingTarget[i + j];
-                                var tcs = new TaskCompletionSource<bool>();
-                                Dispatcher.UIThread.Post(async () =>
-                                {
-                                    try
-                                    {
-                                        await entry.LoadCoverAsync(_imageService, languageOverride: null, forceReload: true);
-                                        tcs.TrySetResult(true);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        tcs.TrySetException(ex);
-                                    }
-                                });
-                                phase3Tasks.Add(tcs.Task);
-                            }
-
-                            if (phase3Tasks.Count > 0)
-                            {
-                                await Task.WhenAll(phase3Tasks);
-                            }
-
-                            await Task.Delay(100, ct);
-                        }
-                        catch (OperationCanceledException) { break; }
-#if DEBUG
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Phase 3 error at {i}: {ex.Message}");
-                        }
-#else
-                        catch { }
-#endif
-                    }
-                }
-
-#if DEBUG
                 AppLogger.LogDebug("Sequential image loading completed");
-#endif
+            }
+            catch (OperationCanceledException)
+            {
+                AppLogger.LogDebug("Sequential image loading cancelled");
             }
             catch (Exception ex)
             {
-                AppLogger.LogDebug($"StartSequentialImageLoading unhandled error: {ex.Message}");
+                AppLogger.LogError("Error loading covers", ex);
+            }
+        }
+
+        private async Task LoadCoversAsync(List<GameEntry> entries, int batchSize, int pauseMs, CancellationToken ct)
+        {
+            foreach (var batch in entries.Chunk(batchSize))
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.WhenAll(batch.Select(entry => entry.LoadCoverAsync(_imageService, forceReload: true)));
+                await Task.Delay(pauseMs, ct);
             }
         }
 
@@ -1022,48 +714,32 @@ namespace MyOwnGames
                     }
                 }
 
-                if (!string.IsNullOrEmpty(runGameExePath))
+                if (runGameExePath == null)
                 {
-                    AppendLog($"Found RunGame.exe at: {runGameExePath}");
-                    AppendLog($"Launching RunGame with Game ID: {appId}");
-
-                    var process = new System.Diagnostics.Process
-                    {
-                        StartInfo = new System.Diagnostics.ProcessStartInfo
-                        {
-                            FileName = runGameExePath,
-                            Arguments = appId.ToString(),
-                            UseShellExecute = false,
-                            CreateNoWindow = false,
-                            WorkingDirectory = Path.GetDirectoryName(runGameExePath)
-                        }
-                    };
-
-                    var started = process.Start();
-                    AppendLog($"RunGame process started: {started}");
-
-                    if (started)
-                    {
-                        AppendLog($"Successfully launched RunGame for game {appId}");
-                    }
-                    else
-                    {
-                        AppendLog($"Failed to start RunGame process for game {appId}");
-                    }
+                    StatusText = "RunGame.exe was not found. Please extract the AchievoLab folders side by side.";
+                    AppLogger.LogWarning($"RunGame.exe not found in any of these locations:\n{string.Join("\n", possiblePaths.Select(Path.GetFullPath))}");
+                    return;
                 }
-                else
+
+                AppLogger.LogDebug($"Launching {runGameExePath} for game {appId}");
+
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
-                    var searchedPaths = string.Join("\n", possiblePaths.Select(Path.GetFullPath));
-                    AppendLog($"RunGame.exe not found in any of these locations:\n{searchedPaths}");
-                }
+                    FileName = runGameExePath,
+                    Arguments = appId.ToString(),
+                    UseShellExecute = false,
+                    CreateNoWindow = false,
+                    WorkingDirectory = Path.GetDirectoryName(runGameExePath)
+                });
             }
             catch (Exception ex)
             {
-                AppendLog($"Error launching RunGame for game {appId}: {ex.Message}");
-                AppLogger.LogDebug($"Error launching RunGame: {ex.Message}");
+                StatusText = $"Could not start RunGame: {ex.Message}";
+                AppLogger.LogError($"Error launching RunGame for game {appId}", ex);
             }
         }
 
+        private bool _closePending;
         private bool _shutdownComplete;
 
         private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
@@ -1073,88 +749,101 @@ namespace MyOwnGames
                 return; // the Close() below re-entered this handler; let it through
             }
 
-            // SaveAndDisposeAsync awaits a Task.Run, so without cancelling the close this handler
-            // returns at the first await, Avalonia closes the last window, the dispatcher shuts
-            // down and the continuation never runs. _isShuttingDown is set on the way in, which
-            // also disarms the Closed and ProcessExit backstops — so nothing finished the save.
+            StatusText = "Closing...";
+            BeginShutdown();
+
+            // A cancelled scan still saves the names it has fetched, and leaving now would lose them.
+            // Windows must not be kept waiting by a cancelled close: it would take that as a refusal
+            // to log off or shut down. So block for a moment instead.
+            if (_scanTask.IsCompleted || e.CloseReason == WindowCloseReason.OSShutdown)
+            {
+                WaitForScan(TimeSpan.FromSeconds(4));
+                FinishShutdown("window closing");
+                return;
+            }
+
             e.Cancel = true;
 
+            // Closing again while the first request is still waiting must not cut it short.
+            if (_closePending)
+            {
+                return;
+            }
+            _closePending = true;
+
+            await Task.WhenAny(_scanTask, Task.Delay(TimeSpan.FromSeconds(15)));
+            FinishShutdown("window closing after a scan");
+            Close();
+        }
+
+        /// <summary>
+        /// Last resort for when the process ends without the window having closed, such as after an
+        /// unhandled exception.
+        /// </summary>
+        /// <remarks>
+        /// The dispatcher no longer runs at this point, so anything awaited here on the UI thread
+        /// would never continue and the process would hang.
+        /// </remarks>
+        public void OnProcessExit()
+        {
+            if (_shutdownComplete)
+            {
+                return;
+            }
+
+            _placementManager?.SavePlacement();
+            BeginShutdown();
+            WaitForScan(TimeSpan.FromSeconds(5));
+        }
+
+        private void BeginShutdown()
+        {
+            _isShuttingDown = true;
+            _cancellationTokenSource?.Cancel();
+            _sequentialLoadCts.Cancel();
+        }
+
+        private void WaitForScan(TimeSpan timeout)
+        {
             try
             {
-                await SaveAndDisposeAsync("window closing");
+                if (!_scanTask.Wait(timeout))
+                {
+                    AppLogger.LogWarning("The scan did not finish saving in time");
+                }
             }
-            finally
+            catch (AggregateException)
             {
-                _shutdownComplete = true;
-                Close();
+                // Cancelled or failed, which its own handler reports. All that matters is that it ended.
             }
         }
 
-        public async Task SaveAndDisposeAsync(string reason)
+        private void FinishShutdown(string reason)
         {
-            if (_isShuttingDown)
+            if (_shutdownComplete)
+            {
                 return;
-            _isShuttingDown = true;
-
-            // Persist window placement on the ProcessExit backstop too (no-op if the
-            // window's Closing already saved it). Keeps placement memory as robust as
-            // the game-data save this shutdown path already guarantees.
-            _placementManager?.SavePlacement();
-
-            AppLogger.OnLog -= _logHandler;
-
-            _cancellationTokenSource?.Cancel();
+            }
+            _shutdownComplete = true;
 
             try
             {
-                AppendLog("Saving game data...");
-                await _dataService.UpdateRemainingCountAsync(0);
-                AppendLog("Game data saved.");
-            }
-            catch (Exception ex)
-            {
-                AppendLog($"Error saving data: {ex.Message}");
-            }
+                _steamService?.Dispose();
+                _steamService = null;
 
-            _steamService?.Dispose();
-            _steamService = null;
-
-            try
-            {
-                if (_imageService != null)
-                {
-                    _imageService.ImageDownloadCompleted -= OnImageDownloadCompleted;
-                    _imageService.Dispose();
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error disposing image service: {ex.Message}");
-            }
-
-            try
-            {
                 _cancellationTokenSource?.Dispose();
                 _cancellationTokenSource = null;
                 _sequentialLoadCts.Dispose();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error disposing cancellation token source: {ex.Message}");
-            }
 
-            try
-            {
-                if (_cdnStatsTimer != null)
-                {
-                    _cdnStatsTimer.Stop();
-                    _cdnStatsTimer.Tick -= CdnStatsTimer_Tick;
-                    _cdnStatsTimer = null;
-                }
+                _searchDebounceTimer?.Stop();
+                _cdnStatsTimer?.Stop();
+
+                _imageService.ImageDownloadCompleted -= OnImageDownloadCompleted;
+                _imageService.Dispose();
             }
             catch (Exception ex)
             {
-                AppLogger.LogDebug($"Error stopping CDN stats timer: {ex.Message}");
+                AppLogger.LogError("Error during shutdown", ex);
             }
 
             AppLogger.LogDebug($"Shutdown completed ({reason})");
@@ -1171,295 +860,64 @@ namespace MyOwnGames
 
         private async void LanguageComboBox_SelectionChanged(object? sender, SelectionChangedEventArgs e)
         {
-            if (_isLoading || LanguageComboBox.SelectedItem == null)
-                return;
-
-            var newLanguage = GetCurrentLanguage();
-            var currentImageServiceLanguage = _imageService?.GetCurrentLanguage();
-
-            AppendLog($"Language switching: UI={newLanguage}, ImageService={currentImageServiceLanguage}");
-
-            if (newLanguage == currentImageServiceLanguage)
+            if (LanguageComboBox.SelectedItem != null)
             {
-                AppendLog($"Language switch skipped - already using {newLanguage}");
-                return;
-            }
-
-            AppendLog($"Language changed from {currentImageServiceLanguage} to: {newLanguage}");
-            StatusText = $"Switching to {newLanguage}...";
-
-            try
-            {
-                _isLoading = true;
-
-                if (_imageService != null)
-                {
-                    await _imageService.SetLanguage(newLanguage);
-                }
-
-                foreach (var gameEntry in AllGameItems)
-                {
-                    gameEntry.CurrentLanguage = newLanguage;
-                }
-
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await ProcessLanguageSwitchImageRefresh(newLanguage);
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.LogDebug($"ProcessLanguageSwitchImageRefresh error: {ex.Message}");
-                    }
-                });
-
-                StatusText = $"Language switched to {newLanguage}. Refreshing images...";
-                AppendLog($"Updated {AllGameItems.Count} games for language: {newLanguage}");
-            }
-            catch (Exception ex)
-            {
-                AppendLog($"Error switching language: {ex.Message}");
-                StatusText = "Error switching language";
-            }
-            finally
-            {
-                _isLoading = false;
+                await ApplySelectedLanguageAsync();
             }
         }
 
-        private async Task ProcessLanguageSwitchImageRefresh(string newLanguage)
+        /// <summary>
+        /// Switches titles and covers to the language selected in the combo box, if it is not the
+        /// current one.
+        /// </summary>
+        /// <remarks>
+        /// Does nothing while the list is in use. The selection is not lost: a running switch checks
+        /// it again before it ends, and the startup load and a scan end by calling this method.
+        /// </remarks>
+        /// <returns>True if a switch took place, in which case covers are being loaded.</returns>
+        private async Task<bool> ApplySelectedLanguageAsync()
         {
-            try
-            {
-                // Use shared CleanSlateLanguageSwitcher
-                await CleanSlateLanguageSwitcher.SwitchLanguageAsync(
-                    GamesGridView,
-                    GameItems,
-                    newLanguage);
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    StartSequentialImageLoading();
-                    StatusText = $"Language switched to {newLanguage}. Loading images...";
-                });
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error during language switch: {ex.GetType().Name}: {ex.Message}");
-                AppLogger.LogDebug($"Stack trace: {ex.StackTrace}");
-                if (ex.InnerException != null)
-                {
-                    AppLogger.LogDebug($"Inner exception: {ex.InnerException.GetType().Name}: {ex.InnerException.Message}");
-                }
-                AppendLog($"Error processing language switch: {ex.GetType().Name}: {ex.Message}");
-            }
-        }
-    }
-
-    public class GameEntry : INotifyPropertyChanged, IImageLoadableItem
-    {
-        public int AppId { get; set; }
-
-        private string _iconUri = "";
-        private volatile bool _isUpdatingIcon = false;
-
-        private volatile bool _coverLoading = false;
-        private string _loadedLanguage = "";
-
-        public string IconUri
-        {
-            get => _iconUri;
-            set
-            {
-                if (_isUpdatingIcon) return;
-
-                try
-                {
-                    _isUpdatingIcon = true;
-
-                    if (_iconUri != value || !string.IsNullOrEmpty(value))
-                    {
-                        _iconUri = value;
-                        OnPropertyChanged();
-                    }
-                }
-                finally
-                {
-                    _isUpdatingIcon = false;
-                }
-            }
-        }
-
-        public string NameEn { get; set; } = "";
-
-        public Dictionary<string, string> LocalizedNames { get; set; } = new();
-
-        private string _currentLanguage = "english";
-        public string CurrentLanguage
-        {
-            get => _currentLanguage;
-            set
-            {
-                if (_currentLanguage != value)
-                {
-                    _currentLanguage = value;
-                    OnPropertyChanged();
-                    OnPropertyChanged(nameof(DisplayName));
-                }
-            }
-        }
-
-        public string DisplayName
-        {
-            get
-            {
-                if (!string.IsNullOrEmpty(CurrentLanguage) &&
-                    LocalizedNames.TryGetValue(CurrentLanguage, out var localizedName) &&
-                    !string.IsNullOrEmpty(localizedName))
-                {
-                    return localizedName;
-                }
-
-                return NameEn;
-            }
-        }
-
-        public string NameLocalized
-        {
-            get => DisplayName;
-            set
-            {
-                if (!string.IsNullOrEmpty(CurrentLanguage) && !string.IsNullOrEmpty(value))
-                {
-                    LocalizedNames[CurrentLanguage] = value;
-                    OnPropertyChanged();
-                    OnPropertyChanged(nameof(DisplayName));
-                }
-            }
-        }
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-        private void OnPropertyChanged([CallerMemberName] string? name = null)
-        {
-            try
-            {
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error in GameEntry.OnPropertyChanged: {ex.Message}");
-            }
-        }
-
-        public void ForceIconRefresh()
-        {
-            try
-            {
-                OnPropertyChanged(nameof(IconUri));
-            }
-            catch (ObjectDisposedException) { }
-        }
-
-        public void SetLocalizedName(string language, string name)
-        {
-            LocalizedNames[language] = name;
-            if (language == CurrentLanguage)
-            {
-                OnPropertyChanged(nameof(DisplayName));
-                OnPropertyChanged(nameof(NameLocalized));
-            }
-        }
-
-        public async Task LoadCoverAsync(SharedImageService imageService, string? languageOverride = null, bool forceReload = false)
-        {
-            if (_coverLoading)
-            {
-#if DEBUG
-                AppLogger.LogDebug($"Skipping LoadCoverAsync for {AppId}: already loading");
-#endif
-                return;
-            }
-
-            if (!forceReload && !ImageLoadingHelper.IsNoIcon(IconUri))
-            {
-#if DEBUG
-                AppLogger.LogDebug($"Skipping LoadCoverAsync for {AppId}: already has valid image");
-#endif
-                return;
-            }
-
-            _coverLoading = true;
-
-            string currentLanguage = languageOverride ?? CurrentLanguage ?? "english";
-
-#if DEBUG
-            AppLogger.LogDebug($"LoadCoverAsync started for {AppId}, language={currentLanguage}");
-#endif
-
-            try
-            {
-                var (imagePath, loadedLanguage) = await ImageLoadingHelper.LoadWithEnglishFallbackAsync(
-                    imageService,
-                    AppId,
-                    currentLanguage,
-                    onEnglishFallbackLoaded: (englishPath) =>
-                    {
-                        _loadedLanguage = "english";
-                        var englishUri = new Uri(englishPath).AbsoluteUri;
-                        Dispatcher.UIThread.Post(() =>
-                        {
-                            if (currentLanguage == CurrentLanguage)
-                            {
-                                IconUri = englishUri;
-#if DEBUG
-                                AppLogger.LogDebug($"UI updated: {AppId} showing English fallback immediately");
-#endif
-                            }
-                        });
-                    },
-                    currentLanguageGetter: () => CurrentLanguage ?? "english"
-                );
-
-                if (!string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
-                {
-                    _loadedLanguage = loadedLanguage;
-                    var fileUri = new Uri(imagePath).AbsoluteUri;
-
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (currentLanguage == CurrentLanguage)
-                        {
-                            IconUri = fileUri;
-#if DEBUG
-                            AppLogger.LogDebug($"UI updated: {AppId} final image in {loadedLanguage}");
-#endif
-                        }
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error loading cover for {AppId}: {ex.Message}");
-            }
-            finally
-            {
-                _coverLoading = false;
-            }
-        }
-
-        public void ClearLoadingState()
-        {
-            _coverLoading = false;
-            _loadedLanguage = "";
-        }
-
-        public bool IsCoverFromLanguage(string language)
-        {
-            if (string.IsNullOrEmpty(_loadedLanguage))
+            if (_isShuttingDown || !_listGate.Wait(0))
                 return false;
 
-            return string.Equals(_loadedLanguage, language, StringComparison.OrdinalIgnoreCase);
+            var switched = false;
+            try
+            {
+                while (!_isShuttingDown && GetCurrentLanguage() is var newLanguage && newLanguage != _imageService.GetCurrentLanguage())
+                {
+                    AppLogger.LogDebug($"Language changed from {_imageService.GetCurrentLanguage()} to {newLanguage}");
+                    StatusText = $"Switching to {newLanguage}...";
+
+                    _sequentialLoadCts.Cancel();
+                    await _imageService.SetLanguage(newLanguage);
+                    switched = true;
+
+                    foreach (var gameEntry in AllGameItems)
+                    {
+                        gameEntry.CurrentLanguage = newLanguage;
+                    }
+
+                    // Pass every game, or those the keyword hides would keep the old language's cover
+                    await CleanSlateLanguageSwitcher.SwitchLanguageAsync(GamesGridView, GameItems, newLanguage, AllGameItems);
+
+                    StatusText = $"Language switched to {newLanguage}. Loading images...";
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = "Error switching language";
+                AppLogger.LogError("Error switching language", ex);
+            }
+            finally
+            {
+                _listGate.Release();
+            }
+
+            if (switched)
+            {
+                StartSequentialImageLoading();
+            }
+            return switched;
         }
     }
 }

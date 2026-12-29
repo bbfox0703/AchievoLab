@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -86,21 +87,19 @@ namespace CommonUtilities.Tests
         /// may only be released by the thread that took it.
         /// </summary>
         [Fact]
-        public async Task CanBeAcquiredAndReleasedOnDifferentThreads()
+        public void CanBeAcquiredAndReleasedOnDifferentThreads()
         {
             using var fileLock = new CrossProcessFileLock(_target);
 
-            var acquiredOn = await Task.Run(() =>
-            {
-                Assert.True(fileLock.TryAcquire(TimeSpan.FromSeconds(1)));
-                return Environment.CurrentManagedThreadId;
-            });
+            // A dedicated thread, joined before this one releases. Task.Run is free to hand both
+            // halves to the same pool thread, which made this test fail at random.
+            var acquired = false;
+            var acquirer = new Thread(() => acquired = fileLock.TryAcquire(TimeSpan.FromSeconds(1)));
+            acquirer.Start();
+            acquirer.Join();
+            Assert.True(acquired);
 
-            await Task.Run(() =>
-            {
-                Assert.NotEqual(acquiredOn, Environment.CurrentManagedThreadId);
-                fileLock.Release();
-            });
+            fileLock.Release();
 
             // Releasing from the other thread really worked, so it can be taken again.
             Assert.True(fileLock.TryAcquire(TimeSpan.FromSeconds(1)));
@@ -124,6 +123,87 @@ namespace CommonUtilities.Tests
             using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
             Assert.False(await contender.TryAcquireAsync(TimeSpan.FromSeconds(30), cts.Token));
+        }
+
+        /// <summary>
+        /// TimeSpan.Zero is also default(TimeSpan), which used to stand for "30 seconds".
+        /// </summary>
+        [Fact]
+        public async Task ZeroTimeoutMakesASingleAttempt()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+
+            var attempt = contender.TryAcquireAsync(TimeSpan.Zero);
+            Assert.True(attempt.IsCompleted);
+            Assert.False(await attempt);
+
+            var stopwatch = Stopwatch.StartNew();
+            Assert.False(contender.TryAcquire(TimeSpan.Zero));
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10));
+        }
+
+        [Fact]
+        public async Task InfiniteTimeoutWaitsUntilTheLockIsReleased()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+            var waiting = contender.TryAcquireAsync(Timeout.InfiniteTimeSpan);
+            Assert.False(waiting.IsCompleted);
+
+            held.Release();
+            Assert.True(await waiting);
+        }
+
+        [Fact]
+        public async Task InfiniteTimeoutCanBeCancelled()
+        {
+            using var held = new CrossProcessFileLock(_target);
+            Assert.True(held.TryAcquire(TimeSpan.FromSeconds(1)));
+
+            using var contender = new CrossProcessFileLock(_target);
+            using var cts = new CancellationTokenSource();
+            var waiting = contender.TryAcquireAsync(Timeout.InfiniteTimeSpan, cts.Token);
+            Assert.False(waiting.IsCompleted);
+
+            cts.Cancel();
+            Assert.False(await waiting);
+        }
+
+        [Fact]
+        public async Task Handles_ReportWhetherTheyHoldTheLockAndReleaseIt()
+        {
+            using var first = new CrossProcessFileLock(_target);
+            using var second = new CrossProcessFileLock(_target);
+
+            using (var held = first.AcquireHandle(TimeSpan.FromSeconds(1)))
+            {
+                Assert.True(held.IsAcquired);
+
+                await using (var refused = await second.AcquireHandleAsync(TimeSpan.Zero, TestContext.Current.CancellationToken))
+                {
+                    Assert.False(refused.IsAcquired);
+                }
+
+                // Disposing the refused handle has not released someone else's lock
+                Assert.False(second.TryAcquire(TimeSpan.Zero));
+            }
+
+            // Disposing the held one has released its own
+            using var next = second.AcquireHandle(TimeSpan.FromSeconds(5));
+            Assert.True(next.IsAcquired);
+        }
+
+        [Fact]
+        public void TryAcquire_AfterDispose_Throws()
+        {
+            var fileLock = new CrossProcessFileLock(_target);
+            fileLock.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => fileLock.TryAcquire(TimeSpan.Zero));
         }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Threading.Tasks;
 
@@ -18,13 +19,27 @@ namespace CommonUtilities
         /// <param name="targetLanguage">The target language to load.</param>
         /// <param name="onEnglishFallbackLoaded">Callback when English fallback is loaded (optional).</param>
         /// <param name="currentLanguageGetter">Function to get current global language (for validation).</param>
-        /// <returns>The final image path (target language or fallback).</returns>
-        public static async Task<(string? imagePath, string loadedLanguage)> LoadWithEnglishFallbackAsync(
+        /// <returns>The final image path (target language or English) and its language, or (null, "") if there is no image.</returns>
+        /// <remarks>
+        /// Runs on the thread pool, because the cache and failure log checks read the disk and the apps
+        /// call this from the UI thread. Both callbacks are therefore invoked on a thread pool thread.
+        /// </remarks>
+        public static Task<(string? imagePath, string loadedLanguage)> LoadWithEnglishFallbackAsync(
             SharedImageService imageService,
             int appId,
             string targetLanguage,
             Action<string>? onEnglishFallbackLoaded = null,
             Func<string>? currentLanguageGetter = null)
+        {
+            return Task.Run(() => LoadCoreAsync(imageService, appId, targetLanguage, onEnglishFallbackLoaded, currentLanguageGetter));
+        }
+
+        private static async Task<(string? imagePath, string loadedLanguage)> LoadCoreAsync(
+            SharedImageService imageService,
+            int appId,
+            string targetLanguage,
+            Action<string>? onEnglishFallbackLoaded,
+            Func<string>? currentLanguageGetter)
         {
             bool isNonEnglish = !string.Equals(targetLanguage, "english", StringComparison.OrdinalIgnoreCase);
             bool englishCached = isNonEnglish && imageService.IsImageCached(appId, "english");
@@ -33,7 +48,7 @@ namespace CommonUtilities
             if (englishCached)
             {
                 var englishPath = await imageService.GetGameImageAsync(appId, "english").ConfigureAwait(false);
-                if (!string.IsNullOrEmpty(englishPath) && File.Exists(englishPath))
+                if (IsRealImage(englishPath))
                 {
                     // Verify language hasn't changed (if validator provided)
                     if (currentLanguageGetter != null)
@@ -75,7 +90,7 @@ namespace CommonUtilities
             // Now load the target language image
             var targetPath = await imageService.GetGameImageAsync(appId, targetLanguage).ConfigureAwait(false);
 
-            if (!string.IsNullOrEmpty(targetPath) && File.Exists(targetPath))
+            if (IsRealImage(targetPath))
             {
                 var loadedLanguage = DetermineLanguageFromPath(targetPath, targetLanguage);
                 return (targetPath, loadedLanguage);
@@ -85,7 +100,7 @@ namespace CommonUtilities
             if (englishCached)
             {
                 var englishPath = await imageService.GetGameImageAsync(appId, "english").ConfigureAwait(false);
-                if (!string.IsNullOrEmpty(englishPath) && File.Exists(englishPath))
+                if (IsRealImage(englishPath))
                 {
                     return (englishPath, "english");
                 }
@@ -93,6 +108,12 @@ namespace CommonUtilities
 
             return (null, "");
         }
+
+        /// <summary>
+        /// Checks for an existing image other than the placeholder, which the image service returns
+        /// when nothing could be loaded.
+        /// </summary>
+        private static bool IsRealImage([NotNullWhen(true)] string? path) => !IsNoIcon(path) && File.Exists(path);
 
         /// <summary>
         /// Determines the language of an image from its file path.

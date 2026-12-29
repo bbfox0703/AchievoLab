@@ -24,9 +24,16 @@ namespace RunGame.Models
 
         /// <summary>
         /// Gets or sets the permission flags for this statistic.
-        /// Non-zero values indicate protected stats that cannot be modified by the user.
+        /// Values with bit 1 or 2 set (permission & 3) indicate protected stats that cannot be modified by the user.
         /// </summary>
         public int Permission { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the value can be shown but not written.
+        /// Average-rate stats are read-only here: Steam only accepts them through
+        /// UpdateAvgRateStat, and a refused SetStat would fail the whole Store.
+        /// </summary>
+        public bool IsReadOnly { get; set; }
     }
 
     /// <summary>

@@ -25,17 +25,29 @@ namespace RunGame
         private readonly long _gameId;
         private readonly ISteamUserStats _steamClient;
         private readonly GameStatsService _gameStatsService;
+        private readonly StatsBatchWriter _statsWriter;
         private readonly DispatcherTimer _callbackTimer;
         private readonly DispatcherTimer _timeTimer;
         private readonly DispatcherTimer _achievementTimer;
 
         private readonly ObservableCollection<AchievementInfo> _achievements = new();
         private readonly ObservableCollection<StatInfo> _statistics = new();
-        private readonly Dictionary<string, int> _achievementCounters = new();
         private List<AchievementInfo> _allAchievements = new();
         private readonly DispatcherTimer _searchDebounceTimer;
 
         private bool _isLoadingStats = false;
+
+        // Counts replacements of _allAchievements. Icon loading outlives the rows it was started
+        // for, so it compares this after every wait and stops once its rows are gone.
+        private int _loadGeneration;
+
+        // A failure to keep on screen until the user's next action. Every failed Store is followed by
+        // a reload, whose own messages would otherwise replace the reason within half a second.
+        private string? _notice;
+
+        // Appended to the load summary when Steam says the user does not own the game.
+        private string _ownershipWarning = string.Empty;
+        private bool _closed;
 
         // Completionist protection ("防呆") opt-in; default ON. Persisted in the shared settings.json.
         private readonly ApplicationSettingsService _settingsService = new();
@@ -54,7 +66,7 @@ namespace RunGame
         private bool _closePromptOpen;
         private bool _pendingTimersCloseConfirmed;
 
-        // Suppresses the SelectionChanged handlers while the constructor seeds the combo boxes.
+        // Suppresses the SelectionChanged handler while the constructor seeds the language box.
         // Assigning SelectedItem raises SelectionChanged synchronously, so OnLanguageChanged used
         // to run a full schema load before LoadStatsAsync had even been started.
         private bool _initializing = true;
@@ -94,6 +106,7 @@ namespace RunGame
             _steamClient = CreateSteamClient(gameId);
 
             _gameStatsService = new GameStatsService(_steamClient, gameId);
+            _statsWriter = new StatsBatchWriter(_gameStatsService);
 
             // Initialize timers (named handlers so OnWindowClosing can -= them)
             _callbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -112,6 +125,7 @@ namespace RunGame
 
             // Set up event handlers
             _gameStatsService.UserStatsReceived += OnUserStatsReceived;
+            _gameStatsService.UserStatsStoreRejected += OnUserStatsStoreRejected;
 
             // Set window title
             string gameName = _steamClient.GetAppData((uint)gameId, "name") ?? gameId.ToString();
@@ -120,9 +134,6 @@ namespace RunGame
 
             // Initialize language options
             InitializeLanguageComboBox();
-
-            // Initialize column layout options
-            InitializeColumnLayoutComboBox();
 
             // Restore the completionist-protection opt-in (default ON)
             InitializeCompletionistProtection();
@@ -138,19 +149,15 @@ namespace RunGame
             if (AppLogger.IsDebugMode)
             {
                 DebugModeLabel.Text = "DEBUG MODE";
-                ClearLogButton.IsVisible = true;
-            }
-            else
-            {
-                ClearLogButton.IsVisible = false;
             }
 
             AppLogger.LogDebug($"RunGame started for game {gameId} in {(AppLogger.IsDebugMode ? "DEBUG" : "RELEASE")} mode");
 
             // Initialize new services
-            _achievementTimerService = new AchievementTimerService(_gameStatsService);
+            _achievementTimerService = new AchievementTimerService(_statsWriter);
             _achievementTimerService.StatusUpdated += OnTimerStatusUpdated;
             _achievementTimerService.AchievementUnlocked += OnTimerAchievementUnlocked;
+            _achievementTimerService.ScheduleRemoved += OnTimerScheduleRemoved;
             _achievementTimerService.ProtectionEnabled = _protectUnlockAll;
             // The Timer toggle is the master switch for scheduled unlocks; it starts off.
             _achievementTimerService.SchedulingEnabled = TimerToggleButton.IsChecked == true;
@@ -226,11 +233,15 @@ namespace RunGame
             try
             {
                 // Unsubscribe event handlers to prevent leaks
+                _closed = true;
+                _loadGeneration++;
                 _gameStatsService.UserStatsReceived -= OnUserStatsReceived;
+                _gameStatsService.UserStatsStoreRejected -= OnUserStatsStoreRejected;
                 if (_achievementTimerService != null)
                 {
                     _achievementTimerService.StatusUpdated -= OnTimerStatusUpdated;
                     _achievementTimerService.AchievementUnlocked -= OnTimerAchievementUnlocked;
+                    _achievementTimerService.ScheduleRemoved -= OnTimerScheduleRemoved;
                 }
 
                 // Dispose services
@@ -352,28 +363,13 @@ namespace RunGame
             LanguageComboBox.SelectedItem = selected;
         }
 
-        private void InitializeColumnLayoutComboBox()
-        {
-            var layouts = new[]
-            {
-                "Compact", "Normal", "Wide", "Extra Wide"
-            };
-
-            foreach (var layout in layouts)
-            {
-                ColumnLayoutComboBox.Items.Add(layout);
-            }
-
-            ColumnLayoutComboBox.SelectedItem = "Normal";
-        }
-
         private async Task LoadStatsAsync()
         {
-            if (_isLoadingStats) return;
+            if (_isLoadingStats || _closed) return;
 
             _isLoadingStats = true;
             LoadingBar.IsVisible = true;
-            StatusLabel.Text = "Loading game statistics...";
+            StatusLabel.Text = WithNotice("Loading game statistics...");
 
             try
             {
@@ -382,14 +378,15 @@ namespace RunGame
                 AppLogger.LogDebug($"LoadStatsAsync: RequestUserStatsAsync returned {success}");
                 if (!success)
                 {
-                    StatusLabel.Text = "Failed to request user stats from Steam";
-                    AppLogger.LogDebug("LoadStatsAsync: Failed to request user stats from Steam");
+                    StatusLabel.Text = WithNotice(_steamClient is UnavailableSteamClient
+                        ? "Steam is not available. Start Steam, sign in, then close this window and open the game again from AnSAM."
+                        : "Failed to request user stats from Steam");
                     LoadingBar.IsVisible = false;
                 }
             }
             catch (Exception ex)
             {
-                StatusLabel.Text = $"Error loading stats: {ex.Message}";
+                StatusLabel.Text = WithNotice($"Error loading stats: {ex.Message}");
                 LoadingBar.IsVisible = false;
             }
             finally
@@ -398,20 +395,23 @@ namespace RunGame
             }
         }
 
+        private string WithNotice(string status) => _notice == null ? status : $"{_notice} — {status}";
+
         private void OnUserStatsReceived(object? sender, UserStatsReceivedEventArgs e)
         {
             AppLogger.LogDebug($"MainWindow.OnUserStatsReceived - GameId: {e.GameId}, Result: {e.Result}, UserId: {e.UserId}");
 
             Dispatcher.UIThread.Post(async () =>
             {
+                if (_closed) return;
+
+                int generation = _loadGeneration;
                 try
                 {
-                    AppLogger.LogDebug($"MainWindow.OnUserStatsReceived dispatched to UI thread");
-
                     if (e.Result != 1)
                     {
                         AppLogger.LogDebug($"UserStatsReceived failed with result: {e.Result}");
-                        StatusLabel.Text = $"Error retrieving stats: {GetErrorDescription(e.Result)}";
+                        StatusLabel.Text = WithNotice($"Error retrieving stats: {StatusText.DescribeSteamResult(e.Result)}");
                         return;
                     }
 
@@ -420,59 +420,102 @@ namespace RunGame
 
                     if (!_gameStatsService.LoadUserGameStatsSchema(currentLanguage))
                     {
-                        StatusLabel.Text = "Failed to load game schema";
+                        StatusLabel.Text = WithNotice("Failed to load game schema");
                         return;
                     }
 
-                    AppLogger.LogDebug("Loading achievements and statistics...");
                     LoadingBar.IsVisible = true;
-
-                    foreach (var achievement in _allAchievements)
-                    {
-                        achievement.PropertyChanged -= OnAchievementPropertyChanged;
-                    }
-
-                    var superseded = _allAchievements;
-                    _allAchievements = _gameStatsService.GetAchievements().ToList();
-
-                    foreach (var achievement in _allAchievements)
-                    {
-                        if (_achievementCounters.TryGetValue(achievement.Id, out int counter))
-                        {
-                            achievement.Counter = counter;
-                        }
-                        achievement.ResetStaging();
-                        achievement.PropertyChanged += OnAchievementPropertyChanged;
-                    }
-
-                    await LoadAchievements();
-                    LoadStatistics();
-
-                    // Restore timer display after loading achievements
-                    UpdateScheduledTimesDisplay();
-
-                    AppLogger.LogDebug($"UI updated - {_achievements.Count} achievements, {_statistics.Count} statistics");
-                    StatusLabel.Text = $"Retrieved {_achievements.Count} achievements and {_statistics.Count} statistics";
-
-                    // Start loading achievement icons
-                    await LoadAchievementIconsAsync();
-
-                    // Notify timer service that stats have been reloaded
-                    PushAchievementSnapshotToTimer();
-                    _achievementTimerService?.NotifyStatsReloaded();
-
-                    ReleaseSupersededIcons(superseded);
-
-                    LoadingBar.IsVisible = false;
+                    generation = ReplaceRows(edits: null);
+                    await FinishLoadingAsync(generation);
                 }
                 catch (Exception ex)
                 {
                     AppLogger.LogDebug($"Error in OnUserStatsReceived: {ex.GetType().Name}: {ex.Message}");
                     AppLogger.LogDebug($"Stack trace: {ex.StackTrace}");
-                    StatusLabel.Text = $"Error loading stats: {ex.Message}";
-                    LoadingBar.IsVisible = false;
+                    StatusLabel.Text = WithNotice($"Error loading stats: {ex.Message}");
+                }
+                finally
+                {
+                    if (generation == _loadGeneration)
+                        LoadingBar.IsVisible = false;
                 }
             });
+        }
+
+        /// <summary>
+        /// Handles a refusal by Steam's servers, which arrives after Store or a timer has already
+        /// reported success.
+        /// </summary>
+        private void OnUserStatsStoreRejected(object? sender, UserStatsStoreRejectedEventArgs e)
+        {
+            Dispatcher.UIThread.Post(() => RefreshAfterFailure(StatusText.DescribeStoreRejection(e.Result)));
+        }
+
+        /// <summary>
+        /// Rebuilds the achievement and statistic rows from Steam's current state and the loaded schema.
+        /// </summary>
+        /// <param name="edits">Ticks and edited values to put back, or null to discard them.</param>
+        /// <returns>The new load generation.</returns>
+        private int ReplaceRows(StagedEdits? edits)
+        {
+            var superseded = _allAchievements;
+            foreach (var achievement in superseded)
+            {
+                achievement.PropertyChanged -= OnAchievementPropertyChanged;
+            }
+
+            // Read and hand over in one go: the timer service must not see a state that an unlock
+            // committed in between has already outdated, nor one that is only pending.
+            var fresh = new List<AchievementInfo>();
+            _statsWriter.RunExclusive(() =>
+            {
+                fresh = _gameStatsService.GetAchievements();
+                _achievementTimerService?.UpdateAchievementSnapshot(fresh.Select(a => new AchievementState(
+                    a.Id, a.IsAchieved, a.IsProtected, AchievementCompletionDetector.IsUnlockAllAchievement(a))));
+                LoadStatistics();
+            });
+
+            _allAchievements = fresh;
+            _loadGeneration++;
+
+            foreach (var achievement in _allAchievements)
+            {
+                achievement.PropertyChanged += OnAchievementPropertyChanged;
+            }
+
+            UpdateScheduledTimesDisplay(restoreTicks: true);
+            edits?.ApplyTo(_allAchievements, _statistics);
+            ApplyFilter();
+            ReleaseSupersededIcons(superseded);
+
+            AppLogger.LogDebug($"Rows replaced - {_allAchievements.Count} achievements, {_statistics.Count} statistics");
+            return _loadGeneration;
+        }
+
+        /// <summary>
+        /// Reports the loaded rows and fetches their icons, the visible ones first. Hidden rows load
+        /// silently afterwards so that they are ready when the filter is cleared.
+        /// </summary>
+        private async Task FinishLoadingAsync(int generation)
+        {
+            string summary = WithNotice(
+                $"Retrieved {_allAchievements.Count} achievements and {_statistics.Count} statistics{_ownershipWarning}");
+            StatusLabel.Text = summary;
+
+            var visible = _achievements.ToList();
+            var visibleSet = new HashSet<AchievementInfo>(visible);
+            var hidden = _allAchievements.Where(a => !visibleSet.Contains(a)).ToList();
+
+            await LoadAchievementIconsAsync(visible, generation, summary);
+            if (generation != _loadGeneration) return;
+
+            LoadingBar.IsVisible = false;
+            // A failure stays on screen rather than giving way to the timer overview.
+            if (_notice == null)
+                _achievementTimerService?.NotifyStatsReloaded();
+
+            // Not awaited: the load itself is done, and the caller hides the progress bar on return.
+            _ = LoadAchievementIconsAsync(hidden, generation, progressPrefix: null);
         }
 
         /// <summary>
@@ -503,60 +546,33 @@ namespace RunGame
             }, DispatcherPriority.Background);
         }
 
-        private async Task LoadAchievements()
+        /// <summary>
+        /// Fills the visible list from the rows that match the search text and the lock-state toggles.
+        /// </summary>
+        /// <remarks>
+        /// Runs in one go on the UI thread. It is cheap, and with a wait in the middle a filter pass
+        /// could finish after a reload and bring back rows that Store no longer looks at.
+        /// </remarks>
+        private void ApplyFilter()
         {
-            StatusLabel.Text = "Filtering achievements...";
-
             string searchText = SearchTextBox.Text ?? string.Empty;
             bool showLockedOnly = ShowLockedButton.IsChecked == true;
             bool showUnlockedOnly = ShowUnlockedButton.IsChecked == true;
 
-            var filtered = new List<AchievementInfo>();
-            int total = _allAchievements.Count;
-
-            await Task.Run(() =>
-            {
-                int processed = 0;
-                foreach (var achievement in _allAchievements)
-                {
-                    bool matchesSearch = string.IsNullOrEmpty(searchText) ||
-                        achievement.Name.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        achievement.Description.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        (!string.IsNullOrEmpty(achievement.EnglishName) &&
-                         achievement.EnglishName.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                        (!string.IsNullOrEmpty(achievement.EnglishDescription) &&
-                         achievement.EnglishDescription.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                        achievement.Id.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0;
-
-                    bool matchesFilter = (!showLockedOnly && !showUnlockedOnly) ||
-                        (showLockedOnly && !achievement.IsAchieved) ||
-                        (showUnlockedOnly && achievement.IsAchieved);
-
-                    if (matchesSearch && matchesFilter)
-                    {
-                        filtered.Add(achievement);
-                    }
-
-                    processed++;
-                    if (processed % 50 == 0)
-                    {
-                        int progress = processed;
-                        Dispatcher.UIThread.Post(() =>
-                        {
-                            StatusLabel.Text = $"Filtering achievements... {progress}/{total}";
-                        });
-                    }
-                }
-            });
-
             _achievements.Clear();
-            foreach (var achievement in filtered)
+            foreach (var achievement in _allAchievements)
             {
-                _achievements.Add(achievement);
+                if (AchievementFilter.Matches(achievement, searchText, showLockedOnly, showUnlockedOnly))
+                {
+                    _achievements.Add(achievement);
+                }
             }
+        }
 
-            // Restore timer display state for filtered achievements
-            UpdateScheduledTimesDisplay();
+        private void ApplyFilterAndReport()
+        {
+            ApplyFilter();
+            StatusLabel.Text = WithNotice($"Showing {_achievements.Count} of {_allAchievements.Count} achievements");
         }
 
         private void LoadStatistics()
@@ -586,6 +602,7 @@ namespace RunGame
         {
             try
             {
+                _notice = null;
                 await LoadStatsAsync();
             }
             catch (Exception ex)
@@ -599,142 +616,57 @@ namespace RunGame
 
         private async void OnStore(object sender, RoutedEventArgs e)
         {
-            // Everything whose checkbox no longer matches Steam. Scoped to _allAchievements rather
-            // than the filtered view so a change staged before the user narrowed the filter is still
-            // written — the confirmation below spells out exactly what that is.
-            var selectedAchievements = _allAchievements
-                .Where(a => a.IsModified && !a.IsProtected)
-                .ToList();
-
-            if (selectedAchievements.Count == 0)
-            {
-                ShowErrorDialog(
-                    "No changes to store. Tick an achievement to unlock it, or untick one to lock it, then press Store.");
-                return;
-            }
-
-            // A scheduled achievement stays staged until its timer fires, so it is always in
-            // selectedAchievements. Skip those rows rather than aborting the whole batch —
-            // otherwise a single pending timer blocks every unrelated change the user made.
-            var timerConflicts = selectedAchievements
-                .Where(a => _achievementTimerService?.GetScheduledTime(a.Id) != null)
-                .ToList();
-
-            foreach (var scheduled in timerConflicts)
-            {
-                selectedAchievements.Remove(scheduled);
-            }
-
-            if (selectedAchievements.Count == 0)
-            {
-                ShowErrorDialog($"Cannot store changes for achievements with active timers: {string.Join(", ", timerConflicts.Select(a => a.Id))}");
-                return;
-            }
-
-            // Completionist protection ("防呆", opt-in / default ON): don't let a game's meta
-            // "unlock every achievement" achievement be unlocked before all of the others are.
-            // A later DLC can add achievements, so this guard can be turned off by the user.
-            var skippedCompletionist = new List<AchievementInfo>();
-            int stillLockedForCompletionist = 0;
-            if (_protectUnlockAll)
-            {
-                // Store writes each checkbox as-is, so the projected state is simply the ticked one
-                // (which equals IsAchieved for every row the user left alone).
-                skippedCompletionist = AchievementCompletionDetector.FindUnsafeCompletionists(
-                    _allAchievements, selectedAchievements, a => a.DesiredAchieved, out stillLockedForCompletionist);
-
-                foreach (var blocked in skippedCompletionist)
-                {
-                    selectedAchievements.Remove(blocked);
-                }
-
-                if (selectedAchievements.Count == 0)
-                {
-                    ShowErrorDialog(
-                        $"Completionist protection is ON. \"{string.Join(", ", skippedCompletionist.Select(a => a.Id))}\" " +
-                        $"unlocks automatically once every other achievement is unlocked ({stillLockedForCompletionist} still locked). " +
-                        $"Unlock the rest first, or turn off the \"Protect Completionist\" button to override.");
-                    return;
-                }
-            }
-
-            // Every item here is staged, so its current state tells you which way it is going:
-            // currently unlocked means the user unticked it, currently locked means they ticked it.
-            var achievedCount = selectedAchievements.Count(a => a.IsAchieved);
-            var unachievedCount = selectedAchievements.Count - achievedCount;
-
-            string confirmMessage;
-            if (achievedCount > 0 && unachievedCount > 0)
-            {
-                confirmMessage = $"You are about to change {selectedAchievements.Count} achievement(s):\n\n" +
-                               $"• {unachievedCount} locked achievement(s) will be UNLOCKED\n" +
-                               $"• {achievedCount} unlocked achievement(s) will be LOCKED\n\n" +
-                               $"Are you sure you want to continue?";
-            }
-            else if (achievedCount > 0)
-            {
-                confirmMessage = $"Are you sure you want to LOCK {achievedCount} unlocked achievement(s)?\n\n" +
-                               $"This will reset them to unachieved state.\n" +
-                               $"This action cannot be easily undone.";
-            }
-            else
-            {
-                confirmMessage = $"Are you sure you want to UNLOCK {unachievedCount} locked achievement(s)?";
-            }
-
-            // Staged rows the current filter hides would otherwise be written invisibly.
-            int hiddenCount = selectedAchievements.Count(a => !_achievements.Contains(a));
-            if (hiddenCount > 0)
-            {
-                confirmMessage +=
-                    $"\n\nNote: {hiddenCount} of these are not visible under the current filter or search.";
-            }
-
-            if (timerConflicts.Count > 0)
-            {
-                confirmMessage +=
-                    $"\n\nNote: {timerConflicts.Count} achievement(s) with an active timer " +
-                    $"({string.Join(", ", timerConflicts.Select(a => a.Id))}) will be SKIPPED — " +
-                    $"they are written when their timer fires. Cancel the timer to store them now.";
-            }
-
-            if (skippedCompletionist.Count > 0)
-            {
-                confirmMessage +=
-                    $"\n\nNote: {skippedCompletionist.Count} completionist achievement(s) " +
-                    $"({string.Join(", ", skippedCompletionist.Select(a => a.Id))}) will be SKIPPED — " +
-                    $"they unlock automatically after every other achievement is unlocked " +
-                    $"({stillLockedForCompletionist} still locked). Turn off \"Protect Completionist\" to override.";
-            }
-
-            var result = await ShowConfirmationDialog("Confirm Achievement Changes", confirmMessage);
-
-            if (!result)
-            {
-                return;
-            }
-
-            // Show loading indicator and disable Store button to prevent multiple clicks
-            LoadingBar.IsVisible = true;
-            StoreButton.IsEnabled = false;
-            StatusLabel.Text = "Storing changes...";
-
-            // Snapshot the modified statistics here, on the UI thread, so the background store
-            // never enumerates the ObservableCollection bound to the list view.
-            var modifiedStats = _statistics.Where(s => s.IsModified).ToList();
-
             try
             {
-                // Kept on a field so OnWindowClosing can defer teardown until these native Steam
-                // calls have finished, rather than releasing the pipe out from under them.
-                _pendingSteamWork = Task.Run(() => PerformStoreStaged(selectedAchievements, modifiedStats));
-                await _pendingSteamWork;
+                _notice = null;
+
+                var plan = StorePlan.Create(
+                    _allAchievements,
+                    _achievements,
+                    _statistics,
+                    EnableStatsEditingCheckBox.IsChecked == true,
+                    HasTimer,
+                    _protectUnlockAll);
+
+                if (plan.Refusal != null)
+                {
+                    ShowErrorDialog(plan.Refusal);
+                    return;
+                }
+
+                if (!await ShowConfirmationDialog("Confirm Changes", plan.Confirmation))
+                {
+                    return;
+                }
+
+                await ExecuteStoreAsync(plan);
             }
             catch (Exception ex)
             {
                 AppLogger.LogDebug($"Error in OnStore: {ex.GetType().Name}: {ex.Message}");
                 AppLogger.LogDebug($"Stack trace: {ex.StackTrace}");
-                StatusLabel.Text = $"Store failed: {ex.Message}";
+                RefreshAfterFailure($"Store failed: {ex.Message}");
+            }
+        }
+
+        private bool HasTimer(AchievementInfo achievement) =>
+            _achievementTimerService?.GetScheduledTime(achievement.Id) != null;
+
+        private async Task ExecuteStoreAsync(StorePlan plan)
+        {
+            // Show loading indicator and disable Store button to prevent multiple clicks
+            LoadingBar.IsVisible = true;
+            StoreButton.IsEnabled = false;
+            StatusLabel.Text = "Storing changes...";
+
+            StoreResult result;
+            try
+            {
+                var work = Task.Run(() => StoreRunner.Execute(plan, _statsWriter));
+                // Kept on a field so OnWindowClosing can defer teardown until these native Steam
+                // calls have finished, rather than releasing the pipe out from under them.
+                _pendingSteamWork = work;
+                result = await work;
             }
             finally
             {
@@ -742,533 +674,51 @@ namespace RunGame
                 LoadingBar.IsVisible = false;
                 StoreButton.IsEnabled = true;
             }
-        }
 
-        private void PerformStoreStaged(List<AchievementInfo> selectedAchievements, IReadOnlyList<StatInfo> modifiedStats)
-        {
-            try
+            // By id: a reload may have replaced the rows while Steam was busy.
+            foreach (var change in result.Achievements)
             {
-                AppLogger.LogDebug($"PerformStoreStaged called for {selectedAchievements.Count} achievements");
-                AppLogger.LogDebug($"Debug mode: {AppLogger.IsDebugMode}");
-
-                // A game's "unlock every achievement" (completionist) achievement must be committed
-                // LAST, in a separate StoreStats, so its unlock is recorded after every other change
-                // in this batch. This applies whether or not completionist protection is enabled.
-                var completionists = selectedAchievements
-                    .Where(AchievementCompletionDetector.IsUnlockAllAchievement).ToList();
-                var others = selectedAchievements
-                    .Where(a => !AchievementCompletionDetector.IsUnlockAllAchievement(a)).ToList();
-
-                int achievementCount = 0;
-
-                // Tracks what this phase has written into Steam's pending buffer so an abort can
-                // put it back — the buffer outlives this method and the next StoreStats from any
-                // source would otherwise commit it.
-                var staged = new List<(AchievementInfo Achievement, bool OriginalState)>();
-
-                // Phase 1: every non-completionist change, plus statistics, committed together.
-                if (!TryApplyStagedAchievements(others, ref achievementCount, staged))
+                foreach (var achievement in _allAchievements.Where(a => a.Id == change.Id))
                 {
-                    RevertStagedAchievements(staged);
-                    return;
+                    achievement.IsAchieved = change.Unlock;
+                    achievement.ResetStaging();
                 }
-
-                int statCount = StoreStatistics(modifiedStats, true);
-                if (statCount < 0)
-                {
-                    AppLogger.LogDebug("Statistics store failed in PerformStoreStaged - refreshing");
-                    RevertStagedAchievements(staged);
-                    RefreshAfterFailure(false);
-                    return;
-                }
-
-                // Only commit phase 1 if it staged something — avoids an empty StoreStats when the
-                // selection was a completionist only (its unlock is committed in phase 2).
-                if ((achievementCount > 0 || statCount > 0) && !CommitStore("PerformStoreStaged phase 1"))
-                {
-                    RevertStagedAchievements(staged);
-                    return;
-                }
-
-                // Phase 1 is committed from here on; only phase 2 work is still undoable.
-                staged.Clear();
-
-                // Phase 2: completionist changes committed last, in their own StoreStats.
-                if (completionists.Count > 0)
-                {
-                    if (!TryApplyStagedAchievements(completionists, ref achievementCount, staged))
-                    {
-                        RevertStagedAchievements(staged);
-                        return;
-                    }
-                    if (!CommitStore("PerformStoreStaged phase 2 (completionist)"))
-                    {
-                        RevertStagedAchievements(staged);
-                        return;
-                    }
-                }
-
-                int finalAchievementCount = achievementCount;
-                int finalStatCount = statCount;
-                Dispatcher.UIThread.Post(() =>
-                {
-                    string prefix = AppLogger.IsDebugMode ? "[DEBUG MODE] Fake stored" : "Successfully stored";
-                    StatusLabel.Text = $"{prefix} {finalAchievementCount} achievements and {Math.Max(0, finalStatCount)} statistics. Refreshing...";
-
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await Task.Delay(500);
-                            Dispatcher.UIThread.Post(async () =>
-                            {
-                                try
-                                {
-                                    await LoadStatsAsync();
-                                }
-                                catch (Exception ex)
-                                {
-                                    AppLogger.LogDebug($"Error reloading stats: {ex.GetType().Name}: {ex.Message}");
-                                }
-                            });
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Error in delayed reload task: {ex.GetType().Name}: {ex.Message}");
-                        }
-                    });
-                });
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error in PerformStoreStaged: {ex.Message}");
-                Dispatcher.UIThread.Post(() =>
-                {
-                    StatusLabel.Text = $"Error: {ex.Message}";
-                });
-            }
-        }
-
-        /// <summary>
-        /// Writes each item's staged <see cref="AchievementInfo.DesiredAchieved"/> via SetAchievement,
-        /// without committing. On the first Steam API failure it surfaces an error and returns false so
-        /// the caller aborts.
-        /// </summary>
-        /// <summary>
-        /// Stages each achievement's target state into Steam's pending buffer.
-        /// </summary>
-        /// <param name="applied">
-        /// Receives every achievement this call staged, with the state it had beforehand, so the
-        /// caller can undo them if a later step in the same batch fails.
-        /// </param>
-        private bool TryApplyStagedAchievements(
-            List<AchievementInfo> list,
-            ref int achievementCount,
-            List<(AchievementInfo Achievement, bool OriginalState)> applied)
-        {
-            foreach (var achievement in list)
-            {
-                if (achievement.IsProtected)
-                {
-                    AppLogger.LogDebug($"Skipping protected achievement {achievement.Id}");
-                    continue;
-                }
-
-                bool originalState = achievement.IsAchieved;
-                bool newState = achievement.DesiredAchieved;
-                AppLogger.LogDebug($"Achievement {achievement.Id} change: {achievement.IsAchieved} -> {newState}");
-
-                if (!_gameStatsService.SetAchievement(achievement.Id, newState))
-                {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (achievement.IsProtected)
-                        {
-                            ShowErrorDialog($"Cannot modify protected achievement:\n\n" +
-                                          $"ID: {achievement.Id}\n" +
-                                          $"Name: {achievement.Name}\n\n" +
-                                          $"This achievement is protected by the game developer and cannot be modified.");
-                        }
-                        else
-                        {
-                            ShowErrorDialog($"Failed to set achievement '{achievement.Id}'. Steam API rejected the change.");
-                        }
-                    });
-                    return false;
-                }
-
-                applied.Add((achievement, originalState));
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    achievement.IsAchieved = newState;
-                });
-
-                achievementCount++;
             }
 
-            return true;
-        }
-
-        /// <summary>
-        /// Undoes achievements staged earlier in a batch that has since failed.
-        /// </summary>
-        /// <remarks>
-        /// SetAchievement only writes Steam's pending buffer; nothing reaches Steam until
-        /// StoreStats. Leaving a failed batch in that buffer meant the next StoreStats from any
-        /// source — the unlock timer firing, a later Store — silently committed a half-applied
-        /// batch the user was told had failed.
-        /// </remarks>
-        private void RevertStagedAchievements(List<(AchievementInfo Achievement, bool OriginalState)> applied)
-        {
-            if (applied.Count == 0)
+            if (result.Failure != null)
             {
+                RefreshAfterFailure(result.Failure);
                 return;
             }
 
-            AppLogger.LogDebug($"Store failed; reverting {applied.Count} achievement(s) staged before the failure");
-
-            foreach (var (achievement, originalState) in applied)
-            {
-                if (!_gameStatsService.SetAchievement(achievement.Id, originalState))
-                {
-                    AppLogger.LogDebug($"Could not revert staged achievement {achievement.Id}");
-                }
-
-                var restored = originalState;
-                Dispatcher.UIThread.Post(() =>
-                {
-                    achievement.IsAchieved = restored;
-                });
-            }
-
-            applied.Clear();
+            string prefix = AppLogger.IsDebugMode ? "[DEBUG MODE] Fake stored" : "Successfully stored";
+            StatusLabel.Text = $"{prefix} {result.Achievements.Count} achievements and {result.StatisticsWritten} statistics. Refreshing...";
+            _ = ReloadAfterAsync(TimeSpan.FromMilliseconds(500));
         }
 
         /// <summary>
-        /// Commits staged achievement/stat changes to Steam via StoreStats. On failure it refreshes
-        /// from Steam and returns false so the caller aborts.
+        /// Shows why a write failed and reloads Steam's real state. The reason stays in the status bar
+        /// through the reload.
         /// </summary>
-        private bool CommitStore(string context)
+        private void RefreshAfterFailure(string reason)
         {
-            bool success = _gameStatsService.StoreStats();
-            AppLogger.LogDebug($"StoreStats result: {success} ({context})");
-
-            if (!success)
-            {
-                AppLogger.LogDebug($"StoreStats failed in {context} - refreshing");
-                Dispatcher.UIThread.Post(() =>
-                {
-                    StatusLabel.Text = "Failed to commit changes to Steam. Refreshing...";
-                });
-                RefreshAfterFailure(false);
-                return false;
-            }
-
-            return true;
+            AppLogger.LogDebug($"Refreshing after failure: {reason}");
+            _notice = reason;
+            StatusLabel.Text = WithNotice("Refreshing data from Steam...");
+            _ = ReloadAfterAsync(TimeSpan.FromMilliseconds(300));
         }
 
-        private void PerformStore(bool silent)
+        private async Task ReloadAfterAsync(TimeSpan delay)
         {
             try
             {
-                AppLogger.LogDebug($"PerformStore called (silent: {silent})");
-
-                int achievementCount = StoreAchievements(silent);
-                if (achievementCount < 0)
-                {
-                    RefreshAfterFailure(silent);
-                    return;
-                }
-
-                int statCount = StoreStatistics(_statistics.Where(s => s.IsModified).ToList(), silent);
-                if (statCount < 0)
-                {
-                    RefreshAfterFailure(silent);
-                    return;
-                }
-
-                if (!_gameStatsService.StoreStats())
-                {
-                    if (!silent)
-                    {
-                        ShowErrorDialog("Failed to commit changes to Steam. Refreshing to restore correct state...");
-                    }
-                    AppLogger.LogDebug("StoreStats failed - refreshing to resync with Steam");
-                    RefreshAfterFailure(silent);
-                    return;
-                }
-
-                if (!silent)
-                {
-                    int finalAchievementCount = achievementCount;
-                    int finalStatCount = statCount;
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        string prefix = AppLogger.IsDebugMode ? "[DEBUG MODE] Fake stored" : "Successfully stored";
-                        StatusLabel.Text = $"{prefix} {finalAchievementCount} achievements and {finalStatCount} statistics. Refreshing...";
-
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                await Task.Delay(500);
-                                Dispatcher.UIThread.Post(async () =>
-                                {
-                                    try
-                                    {
-                                        await LoadStatsAsync();
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        AppLogger.LogDebug($"Error reloading stats: {ex.GetType().Name}: {ex.Message}");
-                                    }
-                                });
-                            }
-                            catch (Exception ex)
-                            {
-                                AppLogger.LogDebug($"Error in delayed reload task: {ex.GetType().Name}: {ex.Message}");
-                            }
-                        });
-                    });
-                }
-                else
-                {
-                    _ = LoadStatsAsync();
-                }
+                await Task.Delay(delay);
+                await LoadStatsAsync();
             }
             catch (Exception ex)
             {
-                AppLogger.LogDebug($"Error in PerformStore: {ex.Message}");
-                if (!silent)
-                {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        ShowErrorDialog($"Error storing stats: {ex.Message}");
-                    });
-                }
+                AppLogger.LogDebug($"Error reloading stats: {ex.GetType().Name}: {ex.Message}");
             }
-        }
-
-        private int StoreAchievements(bool silent)
-        {
-            int count = 0;
-
-            var modifiedAchievements = _achievements.Where(a => a.IsModified).ToList();
-
-            if (modifiedAchievements.Count == 0)
-                return 0;
-
-            var protectedAchievements = modifiedAchievements.Where(a => a.IsProtected).ToList();
-            if (protectedAchievements.Count > 0)
-            {
-                if (!silent)
-                {
-                    var protectedIds = string.Join(", ", protectedAchievements.Select(a => a.Id));
-                    ShowErrorDialog($"Cannot modify protected achievements:\n\n{protectedIds}\n\n" +
-                                  $"These achievements are protected by the game developer.");
-                }
-                AppLogger.LogDebug($"Blocked attempt to modify {protectedAchievements.Count} protected achievements");
-                return -1;
-            }
-
-            var sortedAchievements = SortAchievementsByStatisticDependency(modifiedAchievements);
-
-            foreach (var achievement in sortedAchievements)
-            {
-                AppLogger.LogDebug($"Achievement {achievement.Id} modified: {achievement.IsAchieved} -> {achievement.DesiredAchieved}");
-
-                if (!_gameStatsService.SetAchievement(achievement.Id, achievement.DesiredAchieved))
-                {
-                    if (!silent)
-                    {
-                        if (achievement.IsProtected)
-                        {
-                            ShowErrorDialog($"Cannot modify protected achievement:\n\n" +
-                                          $"ID: {achievement.Id}\n" +
-                                          $"Name: {achievement.Name}\n\n" +
-                                          $"This achievement is protected by the game developer.");
-                        }
-                        else
-                        {
-                            ShowErrorDialog($"Failed to set achievement '{achievement.Id}'. Steam API rejected the change.");
-                        }
-                    }
-                    return -1;
-                }
-
-                // The write succeeded, so the staged value is now what Steam holds.
-                achievement.IsAchieved = achievement.DesiredAchieved;
-                count++;
-            }
-
-            return count;
-        }
-
-        private List<AchievementInfo> SortAchievementsByStatisticDependency(List<AchievementInfo> achievements)
-        {
-            var achievementStatMap = new Dictionary<string, (string statId, int requiredValue)>
-            {
-                { "DestroyXUnits", ("DestroyXUnits_Stat", 5000) },
-                { "037_DestroyXUnitsLow", ("DestroyXUnits_Stat", 2500) },
-                { "WinXSkirmishGames", ("WinXSkirmishGames_Stat", 10) },
-                { "PillageXLocations", ("PillageXLocations_Stat", 100) },
-                { "RebuildXLocations", ("RebuildXLocations_Stat", 100) },
-                { "GetXLocationsToMaxProsperity", ("GetXLocationsToMaxProsperity_Stat", 500) },
-                { "BuildXBuildings", ("BuildXBuildings_Stat", 500) },
-                { "RecruitXUnits", ("RecruitXUnits_Stat", 2000) },
-                { "PlayXCombatCards", ("PlayXCombatCards_Stat", 6000) },
-                { "FindWanderingEruditeOnAllMaps", ("FindWanderingEruditeOnAllMaps_Stat", 8) },
-                { "FinishCampaignOnHardDifficulty", ("FinishCampaignOnHardDifficulty_Stat", 1) },
-                { "UnlockXLexicanumEntries", ("UnlockXLexicanumEntries_Stat", 999) }
-            };
-
-            return achievements.OrderBy(a =>
-            {
-                if (achievementStatMap.TryGetValue(a.Id, out var statInfo))
-                {
-                    return statInfo.requiredValue;
-                }
-                return 0;
-            }).ToList();
-        }
-
-        private void RefreshAfterFailure(bool silent)
-        {
-            AppLogger.LogDebug("RefreshAfterFailure called - reloading stats from Steam");
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(300);
-
-                    Dispatcher.UIThread.Post(async () =>
-                    {
-                        try
-                        {
-                            if (!silent)
-                            {
-                                StatusLabel.Text = "Refreshing data from Steam...";
-                            }
-                            await LoadStatsAsync();
-                            if (!silent)
-                            {
-                                StatusLabel.Text = "Data refreshed from Steam";
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Error during refresh after failure: {ex.GetType().Name}: {ex.Message}");
-                            if (!silent)
-                            {
-                                StatusLabel.Text = "Error refreshing data from Steam";
-                            }
-                        }
-                    });
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error in RefreshAfterFailure task: {ex.GetType().Name}: {ex.Message}");
-                }
-            });
-        }
-
-        /// <summary>
-        /// Writes the given statistics to Steam.
-        /// </summary>
-        /// <param name="modifiedStats">
-        /// Snapshot of the modified rows, taken on the UI thread by the caller. Passing a snapshot
-        /// rather than reading <c>_statistics</c> here matters: this runs on the thread pool during
-        /// a Store, and <c>_statistics</c> is the ObservableCollection bound to the list view, which
-        /// the UI thread clears and refills on every reload.
-        /// </param>
-        /// <param name="silent">True to suppress the error dialog on a validation failure.</param>
-        /// <returns>The number of statistics written, or -1 on failure.</returns>
-        private int StoreStatistics(IReadOnlyList<StatInfo> modifiedStats, bool silent)
-        {
-            int count = 0;
-
-            foreach (var stat in modifiedStats)
-            {
-                if (!_gameStatsService.SetStatistic(stat))
-                {
-                    if (!silent)
-                    {
-                        string errorMessage = BuildStatValidationErrorMessage(stat);
-                        ShowErrorDialog(errorMessage);
-                    }
-                    return -1;
-                }
-                count++;
-            }
-
-            return count;
-        }
-
-        private string BuildStatValidationErrorMessage(StatInfo stat)
-        {
-            if (stat is IntStatInfo intStat)
-            {
-                if (intStat.IsIncrementOnly && intStat.IntValue < intStat.OriginalValue)
-                {
-                    return $"Cannot decrease IncrementOnly statistic '{stat.DisplayName}' ({stat.Id})\n" +
-                           $"Original: {intStat.OriginalValue}, Attempted: {intStat.IntValue}\n\n" +
-                           $"This statistic can only be increased, never decreased.";
-                }
-
-                if (intStat.IntValue < intStat.MinValue || intStat.IntValue > intStat.MaxValue)
-                {
-                    return $"Statistic '{stat.DisplayName}' ({stat.Id}) value out of range\n" +
-                           $"Attempted: {intStat.IntValue}\n" +
-                           $"Valid range: [{intStat.MinValue}, {intStat.MaxValue}]\n\n" +
-                           $"Please enter a value within the allowed range.";
-                }
-
-                if (intStat.MaxChange > 0)
-                {
-                    int change = Math.Abs(intStat.IntValue - intStat.OriginalValue);
-                    if (change > intStat.MaxChange)
-                    {
-                        return $"Statistic '{stat.DisplayName}' ({stat.Id}) change too large\n" +
-                               $"Original: {intStat.OriginalValue}, Attempted: {intStat.IntValue}\n" +
-                               $"Change: {change} (max allowed: {intStat.MaxChange})\n\n" +
-                               $"This statistic can only change by {intStat.MaxChange} at a time.";
-                    }
-                }
-            }
-            else if (stat is FloatStatInfo floatStat)
-            {
-                if (floatStat.IsIncrementOnly && floatStat.FloatValue < floatStat.OriginalValue)
-                {
-                    return $"Cannot decrease IncrementOnly statistic '{stat.DisplayName}' ({stat.Id})\n" +
-                           $"Original: {floatStat.OriginalValue:F2}, Attempted: {floatStat.FloatValue:F2}\n\n" +
-                           $"This statistic can only be increased, never decreased.";
-                }
-
-                if (floatStat.FloatValue < floatStat.MinValue || floatStat.FloatValue > floatStat.MaxValue)
-                {
-                    return $"Statistic '{stat.DisplayName}' ({stat.Id}) value out of range\n" +
-                           $"Attempted: {floatStat.FloatValue:F2}\n" +
-                           $"Valid range: [{floatStat.MinValue:F2}, {floatStat.MaxValue:F2}]\n\n" +
-                           $"Please enter a value within the allowed range.";
-                }
-
-                if (floatStat.MaxChange > float.Epsilon)
-                {
-                    float change = Math.Abs(floatStat.FloatValue - floatStat.OriginalValue);
-                    if (change > floatStat.MaxChange)
-                    {
-                        return $"Statistic '{stat.DisplayName}' ({stat.Id}) change too large\n" +
-                               $"Original: {floatStat.OriginalValue:F2}, Attempted: {floatStat.FloatValue:F2}\n" +
-                               $"Change: {change:F2} (max allowed: {floatStat.MaxChange:F2})\n\n" +
-                               $"This statistic can only change by {floatStat.MaxChange:F2} at a time.";
-                    }
-                }
-            }
-
-            return $"Failed to set statistic '{stat.DisplayName}' ({stat.Id})\n\n" +
-                   $"The value may violate Steam API constraints.";
         }
 
         /// <summary>
@@ -1295,20 +745,8 @@ namespace RunGame
         /// <summary>
         /// Updates the status line with how many changes are staged and waiting for Store.
         /// </summary>
-        private void ReportStagedChanges(string prefix)
-        {
-            var staged = _allAchievements.Where(a => a.IsModified && !a.IsProtected).ToList();
-            if (staged.Count == 0)
-            {
-                StatusLabel.Text = $"{prefix}. No pending changes.";
-                return;
-            }
-
-            int toUnlock = staged.Count(a => a.DesiredAchieved);
-            int toLock = staged.Count - toUnlock;
-            StatusLabel.Text =
-                $"{prefix}. Pending: {toUnlock} to unlock, {toLock} to lock — press Store to apply.";
-        }
+        private void ReportStagedChanges(string prefix) =>
+            StatusLabel.Text = StatusText.DescribeStagedChanges(prefix, _allAchievements, HasTimer);
 
         private void OnLockAll(object sender, RoutedEventArgs e) => StageAll(_ => false, "Unticked");
 
@@ -1325,7 +763,7 @@ namespace RunGame
             int kept = 0;
             foreach (var achievement in _allAchievements)
             {
-                if (_achievementTimerService?.GetScheduledTime(achievement.Id) != null)
+                if (HasTimer(achievement))
                 {
                     if (achievement.IsModified) kept++;
                     continue;
@@ -1345,22 +783,22 @@ namespace RunGame
             _searchDebounceTimer.Start();
         }
 
-        private async void OnShowLockedToggle(object sender, RoutedEventArgs e)
+        private void OnShowLockedToggle(object sender, RoutedEventArgs e)
         {
             if (ShowLockedButton.IsChecked == true && ShowUnlockedButton.IsChecked == true)
             {
                 ShowUnlockedButton.IsChecked = false;
             }
-            await LoadAchievements();
+            ApplyFilterAndReport();
         }
 
-        private async void OnShowUnlockedToggle(object sender, RoutedEventArgs e)
+        private void OnShowUnlockedToggle(object sender, RoutedEventArgs e)
         {
             if (ShowLockedButton.IsChecked == true && ShowUnlockedButton.IsChecked == true)
             {
                 ShowLockedButton.IsChecked = false;
             }
-            await LoadAchievements();
+            ApplyFilterAndReport();
         }
 
         private async void OnLanguageChanged(object? sender, SelectionChangedEventArgs e)
@@ -1374,81 +812,41 @@ namespace RunGame
 
             // async void: an escaping exception would take the process down, so nothing may leave
             // this method. Matches OnRefresh and OnSearchDebounceTimerTick.
+            int generation = _loadGeneration;
             try
             {
+                _notice = null;
                 string currentLanguage = LanguageComboBox.SelectedItem as string ?? "english";
 
                 LoadingBar.IsVisible = true;
 
-                foreach (var achievement in _allAchievements)
-                {
-                    achievement.PropertyChanged -= OnAchievementPropertyChanged;
-                }
-
                 if (!_gameStatsService.LoadUserGameStatsSchema(currentLanguage))
                 {
                     StatusLabel.Text = "Failed to load game schema";
-                    LoadingBar.IsVisible = false;
                     return;
                 }
 
-                var superseded = _allAchievements;
-                _allAchievements = _gameStatsService.GetAchievements().ToList();
-
-                foreach (var achievement in _allAchievements)
-                {
-                    if (_achievementCounters.TryGetValue(achievement.Id, out int counter))
-                    {
-                        achievement.Counter = counter;
-                    }
-                    achievement.ResetStaging();
-                    achievement.PropertyChanged += OnAchievementPropertyChanged;
-                }
-
-                await LoadAchievements();
-                LoadStatistics();
-                UpdateScheduledTimesDisplay();
-                await LoadAchievementIconsAsync();
-                PushAchievementSnapshotToTimer();
-                _achievementTimerService?.NotifyStatsReloaded();
-
-                ReleaseSupersededIcons(superseded);
-
-                LoadingBar.IsVisible = false;
+                // Only the texts change, so what the user has staged stays.
+                var edits = StagedEdits.Capture(_allAchievements, _statistics);
+                generation = ReplaceRows(edits);
+                await FinishLoadingAsync(generation);
             }
             catch (Exception ex)
             {
                 AppLogger.LogDebug($"Error in OnLanguageChanged: {ex.GetType().Name}: {ex.Message}");
                 StatusLabel.Text = $"Error switching language: {ex.Message}";
-                LoadingBar.IsVisible = false;
             }
-        }
-
-        private void OnColumnLayoutChanged(object? sender, SelectionChangedEventArgs e)
-        {
-            if (ColumnLayoutComboBox.SelectedItem is string layout)
+            finally
             {
-                ApplyColumnLayout(layout);
-            }
-        }
-
-        private void ApplyColumnLayout(string layout)
-        {
-            AppLogger.LogDebug($"Column layout changed to: {layout}");
-            StatusLabel.Text = $"Column layout set to: {layout}. Use scroll and zoom for better viewing.";
-
-            if (layout == "Compact")
-            {
-                StatusLabel.Text = "Compact view selected. Tip: Use Ctrl+Mouse wheel to zoom for better readability.";
-            }
-            else if (layout == "Extra Wide")
-            {
-                StatusLabel.Text = "Extra Wide view selected. Tip: Use horizontal scroll to see all columns.";
+                if (generation == _loadGeneration)
+                    LoadingBar.IsVisible = false;
             }
         }
 
         private async void OnSetTimer(object sender, RoutedEventArgs e)
         {
+            _notice = null;
+
             // Same input as Store: the checkboxes. Ticking a locked achievement says "I want this
             // unlocked" — Store does it now, Set Timer does it at a time you choose.
             var staged = _allAchievements
@@ -1473,6 +871,11 @@ namespace RunGame
                 return;
             }
 
+            // Pending timers keep their tick, so they are in here too. They must not move along with a
+            // newly ticked achievement.
+            selectedAchievements = TimerPlanner.SelectForScheduling(selectedAchievements, HasTimer, out int unchangedTimers);
+            bool isReschedule = selectedAchievements.All(HasTimer);
+
             // Completionist protection ("防呆"): mirror the Store guard on the timer path so a game's
             // "unlock every achievement" achievement cannot be scheduled to unlock before every other
             // achievement is unlocked or already scheduled. Opt-in / default ON.
@@ -1486,7 +889,7 @@ namespace RunGame
                 bool WillBeUnlocked(AchievementInfo a) =>
                     a.IsAchieved
                     || batchSet.Contains(a)
-                    || _achievementTimerService?.GetScheduledTime(a.Id) != null;
+                    || HasTimer(a);
 
                 var blockedCompletionists = AchievementCompletionDetector.FindUnsafeCompletionists(
                     _allAchievements, selectedAchievements, WillBeUnlocked, out int stillPendingForTimer);
@@ -1516,7 +919,7 @@ namespace RunGame
 
             try
             {
-                var dialogResult = await ShowTimerDialog(selectedAchievements);
+                var dialogResult = await ShowTimerDialog(selectedAchievements, isReschedule);
 
                 if (dialogResult.HasValue)
                 {
@@ -1528,10 +931,36 @@ namespace RunGame
                         return;
                     }
 
-                    foreach (var achievement in selectedAchievements)
+                    // Timers keep running behind the dialog, and a reload replaces the rows, so go by
+                    // id and leave out what has been unlocked in the meantime.
+                    var batchIds = selectedAchievements.Select(a => a.Id).ToHashSet();
+                    batchIds.ExceptWith(_allAchievements.Where(a => a.IsAchieved).Select(a => a.Id));
+
+                    if (_protectUnlockAll)
                     {
-                        achievement.ScheduledUnlockTime = unlockTime;
-                        _achievementTimerService?.ScheduleAchievement(achievement.Id, unlockTime);
+                        var conflict = TimerPlanner.FindOrderConflict(
+                            _allAchievements, batchIds, unlockTime, id => _achievementTimerService?.GetScheduledTime(id));
+                        if (conflict != null)
+                        {
+                            ShowErrorDialog(conflict);
+                            return;
+                        }
+                    }
+
+                    int scheduledCount = batchIds.Count(
+                        id => _achievementTimerService?.ScheduleAchievement(id, unlockTime) == true);
+                    UpdateScheduledTimesDisplay();
+
+                    if (scheduledCount < batchIds.Count)
+                    {
+                        ShowErrorDialog($"Only {scheduledCount} of {batchIds.Count} achievement(s) were scheduled: the time has passed.");
+                        return;
+                    }
+
+                    if (scheduledCount == 0)
+                    {
+                        ShowErrorDialog("Nothing was scheduled: the selected achievements are already unlocked.");
+                        return;
                     }
 
                     // Seed the next dialog so scheduling the rest of the batch keeps this minute.
@@ -1543,9 +972,13 @@ namespace RunGame
                         ? string.Empty
                         : " — TIMER IS OFF, nothing will unlock until you press Start Timer";
 
+                    var unchangedNote = unchangedTimers > 0
+                        ? $" ({unchangedTimers} existing timer(s) left unchanged)"
+                        : string.Empty;
+
                     var formattedTime = unlockTime.ToString("yyyy-MM-dd HH:mm:ss.f");
                     StatusLabel.Text =
-                        $"Scheduled {selectedAchievements.Count} achievement(s) to unlock at {formattedTime}{completionistSkipNote}{pausedNote}";
+                        $"{(isReschedule ? "Rescheduled" : "Scheduled")} {scheduledCount} achievement(s) to unlock at {formattedTime}{unchangedNote}{completionistSkipNote}{pausedNote}";
                 }
                 else
                 {
@@ -1559,7 +992,7 @@ namespace RunGame
             }
         }
 
-        private async Task<DateTime?> ShowTimerDialog(List<AchievementInfo> achievements)
+        private async Task<DateTime?> ShowTimerDialog(List<AchievementInfo> achievements, bool isReschedule)
         {
             var dialog = new Window
             {
@@ -1596,7 +1029,10 @@ namespace RunGame
 
             stack.Children.Add(new TextBlock
             {
-                Text = $"Achievements to be scheduled ({achievements.Count}):",
+                Text = isReschedule
+                    ? $"Existing timers that will MOVE to this time ({achievements.Count}):"
+                    : $"Achievements to be scheduled ({achievements.Count}):",
+                TextWrapping = TextWrapping.Wrap,
                 FontWeight = FontWeight.SemiBold
             });
 
@@ -1707,7 +1143,7 @@ namespace RunGame
 
                 if (selectedAchievements.Count == 0)
                 {
-                    ShowErrorDialog("Tick the achievements whose timers you want to cancel.");
+                    ShowErrorDialog("Tick the achievements whose timers you want to cancel, or use Reset All Timers.");
                     return;
                 }
 
@@ -1742,7 +1178,14 @@ namespace RunGame
             }
         }
 
-        private void UpdateScheduledTimesDisplay()
+        /// <summary>
+        /// Brings the Scheduled Time column in line with the timer service.
+        /// </summary>
+        /// <param name="restoreTicks">
+        /// True after the rows were rebuilt, which drops the tick that stands for a pending timer.
+        /// Otherwise a row the user has unticked, to reschedule another one on its own, stays unticked.
+        /// </param>
+        private void UpdateScheduledTimesDisplay(bool restoreTicks = false)
         {
             if (_achievementTimerService == null) return;
 
@@ -1753,10 +1196,8 @@ namespace RunGame
                 if (scheduledAchievements.TryGetValue(achievement.Id, out var scheduledTime))
                 {
                     achievement.ScheduledUnlockTime = scheduledTime;
-                    // A pending timer is a standing "this will be unlocked", so keep its tick on.
-                    // Reloading replaces every AchievementInfo, which would otherwise drop the tick
-                    // and leave the timer unreachable from the tick-driven Reset Ticked Timers.
-                    achievement.DesiredAchieved = true;
+                    if (restoreTicks)
+                        achievement.DesiredAchieved = true;
                 }
                 else
                 {
@@ -1805,23 +1246,6 @@ namespace RunGame
             AppLogger.LogDebug($"Completionist protection set to {_protectUnlockAll}");
         }
 
-        /// <summary>
-        /// Pushes an immutable snapshot of every achievement's state (achieved / protected /
-        /// completionist) to the timer service so scheduled unlocks can order and guard the
-        /// completionist achievement without reading UI-thread-owned collections.
-        /// </summary>
-        private void PushAchievementSnapshotToTimer()
-        {
-            if (_achievementTimerService == null) return;
-
-            var states = _allAchievements
-                .Select(a => new AchievementState(
-                    a.Id, a.IsAchieved, a.IsProtected, AchievementCompletionDetector.IsUnlockAllAchievement(a)))
-                .ToList();
-
-            _achievementTimerService.UpdateAchievementSnapshot(states);
-        }
-
         private void OnTimerToggle(object sender, RoutedEventArgs e)
         {
             bool on = TimerToggleButton.IsChecked == true;
@@ -1860,12 +1284,12 @@ namespace RunGame
             _steamClient.RunCallbacks();
         }
 
-        private async void OnSearchDebounceTimerTick(object? sender, EventArgs e)
+        private void OnSearchDebounceTimerTick(object? sender, EventArgs e)
         {
             try
             {
                 _searchDebounceTimer.Stop();
-                await LoadAchievements();
+                ApplyFilterAndReport();
             }
             catch (Exception ex)
             {
@@ -1877,29 +1301,7 @@ namespace RunGame
 
         private void OnAchievementTimerTick(object? sender, EventArgs e)
         {
-            bool shouldStore = false;
             TimerStatusLabel.Text = DateTime.Now.Second % 2 == 0 ? "*" : "-";
-
-            foreach (var achievement in _achievements.Where(a => a.Counter > 0))
-            {
-                achievement.Counter--;
-                _achievementCounters[achievement.Id] = achievement.Counter;
-
-                if (achievement.Counter == 0)
-                {
-                    // Stage the unlock; PerformStore below writes everything that is staged and
-                    // brings IsAchieved up to date once Steam has accepted it.
-                    achievement.DesiredAchieved = true;
-                    achievement.Counter = -1;
-                    _achievementCounters[achievement.Id] = -1;
-                    shouldStore = true;
-                }
-            }
-
-            if (shouldStore)
-            {
-                PerformStore(true);
-            }
         }
 
         private async Task<bool> ShowConfirmationDialog(string title, string message)
@@ -1920,10 +1322,15 @@ namespace RunGame
 
             var stack = new StackPanel { Margin = new Thickness(20), Spacing = 15 };
 
-            stack.Children.Add(new TextBlock
+            // Scrolls, because Store lists every single change and the buttons have to stay reachable.
+            stack.Children.Add(new ScrollViewer
             {
-                Text = message,
-                TextWrapping = TextWrapping.Wrap
+                MaxHeight = 420,
+                Content = new TextBlock
+                {
+                    Text = message,
+                    TextWrapping = TextWrapping.Wrap
+                }
             });
 
             var buttonPanel = new StackPanel
@@ -1975,26 +1382,11 @@ namespace RunGame
             }
         }
 
-        private static string GetErrorDescription(int errorCode)
-        {
-            return errorCode switch
-            {
-                1 => "Success",
-                2 => "Generic error - game may not be running, data not synchronized, or access denied",
-                3 => "No connection to Steam",
-                4 => "Invalid user",
-                5 => "Invalid app ID",
-                6 => "Invalid state",
-                7 => "Invalid parameter",
-                8 => "Not logged in",
-                9 => "Wrong user",
-                10 => "Invalid version",
-                _ => $"Unknown error code: {errorCode}"
-            };
-        }
-
         private void TestGameOwnership()
         {
+            // Without Steam every question is answered with "no", which says nothing about the game.
+            if (_steamClient is UnavailableSteamClient) return;
+
             try
             {
                 bool ownsGame = _steamClient.IsSubscribedApp((uint)_gameId);
@@ -2011,7 +1403,7 @@ namespace RunGame
 
                 if (!ownsGame)
                 {
-                    StatusLabel.Text = "Warning: Steam reports you don't own this game";
+                    _ownershipWarning = " — Warning: Steam reports you don't own this game";
                 }
             }
             catch (Exception ex)
@@ -2020,115 +1412,74 @@ namespace RunGame
             }
         }
 
-        private void OnClearLog(object sender, RoutedEventArgs e)
+        /// <summary>
+        /// Loads icons in small batches until done or until the rows have been replaced.
+        /// </summary>
+        /// <param name="achievements">The rows to load icons for.</param>
+        /// <param name="generation">The load generation the rows belong to.</param>
+        /// <param name="progressPrefix">Status text to show progress behind, or null for none.</param>
+        private async Task LoadAchievementIconsAsync(
+            List<AchievementInfo> achievements, int generation, string? progressPrefix)
         {
-            AppLogger.ClearLog();
-            AppLogger.LogDebug("Debug log cleared by user");
-            StatusLabel.Text = "Debug log cleared";
-        }
+            const int batchSize = 10;
+            int processed = 0;
+            string? shown = progressPrefix;
 
-        private async Task LoadAchievementIconsAsync()
-        {
-            if (_achievementIconService == null) return;
-
-            try
+            foreach (var batch in achievements.Chunk(batchSize))
             {
-                var achievements = _achievements.ToList();
-                int total = achievements.Count;
-                int processed = 0;
-                const int batchSize = 10;
+                await Task.WhenAll(batch.Select(a => LoadIconAsync(a, generation)));
+                if (generation != _loadGeneration) return;
 
-                foreach (var batch in achievements.Chunk(batchSize))
+                processed += batch.Length;
+
+                // Only ever replaces its own text, so errors and timer messages stay readable.
+                if (shown != null && StatusLabel.Text == shown)
                 {
-                    var tasks = batch.Select(async achievement =>
-                    {
-                        string iconFileName = achievement.IsAchieved || string.IsNullOrEmpty(achievement.IconLocked)
-                            ? achievement.IconNormal
-                            : achievement.IconLocked;
-
-                        if (string.IsNullOrEmpty(iconFileName)) return;
-
-                        try
-                        {
-                            var iconPath = await _achievementIconService.GetAchievementIconAsync(
-                                achievement.Id, iconFileName, achievement.IsAchieved);
-
-                            if (!string.IsNullOrEmpty(iconPath))
-                            {
-                                Dispatcher.UIThread.Post(() =>
-                                {
-                                    try
-                                    {
-                                        achievement.IconImage = new Bitmap(iconPath);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        AppLogger.LogDebug($"Error creating Bitmap for {achievement.Id}: {ex.Message}");
-                                    }
-                                });
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Error loading icon for {achievement.Id}: {ex.Message}");
-                        }
-                    });
-
-                    await Task.WhenAll(tasks);
-                    processed += batch.Length;
-
-                    int progress = processed;
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        StatusLabel.Text = $"Loading icons... {progress}/{total}";
-                    });
-
-                    await Task.Delay(1);
+                    shown = processed < achievements.Count
+                        ? $"{progressPrefix} — loading icons {processed}/{achievements.Count}"
+                        : progressPrefix;
+                    StatusLabel.Text = shown;
                 }
 
-                AppLogger.LogDebug($"Finished loading icons for {total} achievements");
+                await Task.Delay(1);
+                if (generation != _loadGeneration) return;
             }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error loading achievement icons: {ex.Message}");
-            }
+
+            AppLogger.LogDebug($"Finished loading icons for {achievements.Count} achievements");
         }
 
-        private async void OnAchievementPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        /// <summary>
+        /// Loads the icon for an achievement's current state. Drops the result when the row was
+        /// replaced or changed state while the download ran.
+        /// </summary>
+        private async Task LoadIconAsync(AchievementInfo achievement, int generation)
         {
             if (_achievementIconService == null) return;
-            if (e.PropertyName != nameof(AchievementInfo.IsAchieved)) return;
-            if (sender is not AchievementInfo achievement) return;
 
-            string iconFileName = achievement.IsAchieved || string.IsNullOrEmpty(achievement.IconLocked)
-                ? achievement.IconNormal
-                : achievement.IconLocked;
+            bool isAchieved = achievement.IsAchieved;
+            string iconFileName = achievement.IconUrl;
             if (string.IsNullOrEmpty(iconFileName)) return;
 
             try
             {
                 var iconPath = await _achievementIconService.GetAchievementIconAsync(
-                    achievement.Id, iconFileName, achievement.IsAchieved);
+                    achievement.Id, iconFileName, isAchieved);
 
-                if (!string.IsNullOrEmpty(iconPath))
-                {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        try
-                        {
-                            achievement.IconImage = new Bitmap(iconPath);
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLogger.LogDebug($"Error creating Bitmap for {achievement.Id}: {ex.Message}");
-                        }
-                    });
-                }
+                if (string.IsNullOrEmpty(iconPath) || generation != _loadGeneration || achievement.IsAchieved != isAchieved)
+                    return;
+
+                achievement.IconImage = new Bitmap(iconPath);
             }
             catch (Exception ex)
             {
-                AppLogger.LogDebug($"Error updating icon for {achievement.Id}: {ex.Message}");
+                AppLogger.LogDebug($"Error loading icon for {achievement.Id}: {ex.Message}");
             }
+        }
+
+        private async void OnAchievementPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(AchievementInfo.IsAchieved) && sender is AchievementInfo achievement)
+                await LoadIconAsync(achievement, _loadGeneration);
         }
 
         private void UpdateTimerStatusIndicator(bool isActive)
@@ -2199,15 +1550,38 @@ namespace RunGame
         {
             Dispatcher.UIThread.Post(() =>
             {
+                // Nothing is left to do for an unlocked achievement, including a reschedule made while
+                // the unlock was being written.
+                _achievementTimerService?.CancelSchedule(achievementId);
+
                 var achievement = _allAchievements.FirstOrDefault(a => a.Id == achievementId);
-                if (achievement != null && !achievement.IsAchieved)
+                if (achievement == null) return;
+
+                if (!achievement.IsAchieved)
                 {
                     achievement.IsAchieved = true;
-                    // Steam now holds this, so clear any tick the user had staged for it.
-                    achievement.ResetStaging();
-                    achievement.ScheduledUnlockTime = null;
-                    AppLogger.LogDebug($"UI updated for timer-unlocked achievement: {achievementId}");
+                    achievement.UnlockTime = DateTime.Now;
                 }
+
+                // Steam now holds this, so clear any tick the user had staged for it.
+                achievement.ResetStaging();
+                achievement.ScheduledUnlockTime = null;
+                AppLogger.LogDebug($"UI updated for timer-unlocked achievement: {achievementId}");
+            });
+        }
+
+        private void OnTimerScheduleRemoved(string achievementId, string reason)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                StatusLabel.Text = reason;
+
+                // The user may have scheduled it again before this ran.
+                var achievement = _allAchievements.FirstOrDefault(a => a.Id == achievementId);
+                if (achievement == null || HasTimer(achievement)) return;
+
+                achievement.ScheduledUnlockTime = null;
+                achievement.ResetStaging();
             });
         }
 
@@ -2215,7 +1589,7 @@ namespace RunGame
         {
             // The constructor acquires the Steam pipe and global user handle before it decides
             // whether Initialized is true, and Dispose is the only thing that gives them back
-            // (there is no finalizer). Falling through to the modern client without disposing
+            // (there is no finalizer). Falling through without disposing
             // leaked both for the life of the process.
             SteamGameClient? legacyClient = null;
             try
@@ -2242,35 +1616,8 @@ namespace RunGame
                 legacyClient?.Dispose();
             }
 
-            ModernSteamClient? modernClient = null;
-            try
-            {
-                AppLogger.LogDebug("Falling back to ModernSteamClient (limited functionality)...");
-                modernClient = new ModernSteamClient(gameId);
-
-                if (modernClient.Initialized)
-                {
-                    AppLogger.LogDebug("ModernSteamClient initialized successfully (but cannot simulate game execution)");
-                    var initialized = modernClient;
-                    modernClient = null; // ownership transfers to the caller
-                    return initialized;
-                }
-
-                AppLogger.LogDebug("ModernSteamClient failed to initialize, disposing...");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"ModernSteamClient creation failed: {ex.Message}");
-            }
-            finally
-            {
-                // Shuts the native API down even when only SteamAPI_InitFlat got as far as
-                // succeeding, so the retry below does not re-init an already-initialized API.
-                modernClient?.Dispose();
-            }
-
-            AppLogger.LogDebug("Both Steam clients failed, creating non-functional ModernSteamClient for compatibility");
-            return new ModernSteamClient(gameId);
+            AppLogger.LogWarning("Steam is not available; achievements and statistics cannot be loaded");
+            return new UnavailableSteamClient();
         }
     }
 }

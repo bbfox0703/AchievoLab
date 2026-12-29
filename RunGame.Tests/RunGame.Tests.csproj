@@ -14,29 +14,36 @@
   <ItemGroup>
     <Compile Include="../RunGame/Services/GameStatsService.cs" Link="GameStatsService.cs" />
     <Compile Include="../RunGame/Services/AchievementCompletionDetector.cs" Link="AchievementCompletionDetector.cs" />
+    <Compile Include="../RunGame/Services/AchievementFilter.cs" Link="AchievementFilter.cs" />
+    <Compile Include="../RunGame/Services/AchievementIconService.cs" Link="AchievementIconService.cs" />
+    <Compile Include="../RunGame/Services/AchievementTimerService.cs" Link="AchievementTimerService.cs" />
+    <Compile Include="../RunGame/Services/AppIdArgument.cs" Link="AppIdArgument.cs" />
+    <Compile Include="../RunGame/Services/MouseMoverService.cs" Link="MouseMoverService.cs" />
+    <Compile Include="../RunGame/Services/StagedEdits.cs" Link="StagedEdits.cs" />
+    <Compile Include="../RunGame/Services/StatsBatchWriter.cs" Link="StatsBatchWriter.cs" />
+    <Compile Include="../RunGame/Services/StatusText.cs" Link="StatusText.cs" />
+    <Compile Include="../RunGame/Services/StorePlan.cs" Link="StorePlan.cs" />
+    <Compile Include="../RunGame/Services/TimerPlanner.cs" Link="TimerPlanner.cs" />
     <Compile Include="../RunGame/Models/StatInfo.cs" Link="StatInfo.cs" />
+    <Compile Include="../RunGame/Models/StatValidationResult.cs" Link="StatValidationResult.cs" />
     <Compile Include="../RunGame/Models/AchievementDefinition.cs" Link="AchievementDefinition.cs" />
     <Compile Include="../RunGame/Models/StatDefinition.cs" Link="StatDefinition.cs" />
     <Compile Include="../RunGame/Models/AchievementInfo.cs" Link="AchievementInfo.cs" />
     <Compile Include="../RunGame/Steam/ISteamUserStats.cs" Link="ISteamUserStats.cs" />
     <Compile Include="../RunGame/Steam/SteamDllResolver.cs" Link="SteamDllResolver.cs" />
     <Compile Include="../RunGame/Steam/SteamGameClient.cs" Link="SteamGameClient.cs" />
-    <Compile Include="../RunGame/Steam/ModernSteamClient.cs" Link="ModernSteamClient.cs" />
+    <Compile Include="../RunGame/Steam/UnavailableSteamClient.cs" Link="UnavailableSteamClient.cs" />
     <Compile Include="../RunGame/Utils/KeyValue.cs" Link="KeyValue.cs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.1.4" />
-    <PackageReference Include="HarfBuzzSharp.NativeAssets.Win32" Version="14.2.1.1" />
-    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.14" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
-    <PackageReference Include="Microsoft.Testing.Extensions.Telemetry" Version="2.3.2" />
-    <PackageReference Include="Microsoft.Testing.Extensions.TrxReport.Abstractions" Version="2.3.2" />
-    <PackageReference Include="Microsoft.Testing.Platform" Version="2.3.2" />
-    <PackageReference Include="Microsoft.Testing.Platform.MSBuild" Version="2.3.2" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="HarfBuzzSharp.NativeAssets.Win32" Version="15.0.0.100" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.16" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.150.1" />
-    <PackageReference Include="xunit.v3" Version="3.2.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.159.0" />
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>

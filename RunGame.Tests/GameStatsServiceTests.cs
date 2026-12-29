@@ -64,7 +64,9 @@ namespace RunGame.Tests
             public bool IsSubscribedApp(uint gameId) => true;
             public string? GetAppData(uint appId, string key) => null;
             public void RegisterUserStatsCallback(Action<SteamGameClient.UserStatsReceived> callback) { }
-            public string GetCurrentGameLanguage() => "english";
+            public void RegisterUserStatsStoredCallback(Action<SteamGameClient.UserStatsStored> callback) => StoredCallback = callback;
+
+            public Action<SteamGameClient.UserStatsStored>? StoredCallback { get; private set; }
         }
 
         [Fact]
@@ -310,6 +312,105 @@ namespace RunGame.Tests
             bool result = service.SetStatistic(stat);
 
             Assert.True(result);
+        }
+
+        [Theory]
+        [InlineData(-1, int.MaxValue)]            // the int difference is int.MinValue, which has no absolute value
+        [InlineData(int.MinValue, int.MaxValue)]  // the int difference wraps to -1
+        [InlineData(int.MaxValue, int.MinValue)]
+        public void SetStatistic_RejectsChangesTooLargeForAnInt(int original, int attempted)
+        {
+            var service = new GameStatsService(new MockSteamUserStats(), 400);
+            var stat = new IntStatInfo { Id = "s", OriginalValue = original, IntValue = attempted, MaxChange = 10 };
+
+            Assert.False(service.SetStatistic(stat));
+            Assert.Equal(StatValidationError.ChangeTooLarge, GameStatsService.ValidateStatistic(stat).Error);
+        }
+
+        public static TheoryData<StatInfo, StatValidationError> ValidationCases => new()
+        {
+            { new IntStatInfo { OriginalValue = 5, IntValue = 6 }, StatValidationError.None },
+            { new IntStatInfo { OriginalValue = 5, IntValue = 6, Permission = 2 }, StatValidationError.Protected },
+            { new IntStatInfo { OriginalValue = 5, IntValue = 4, IsIncrementOnly = true }, StatValidationError.DecreaseNotAllowed },
+            { new IntStatInfo { OriginalValue = 5, IntValue = 11, MaxValue = 10 }, StatValidationError.OutOfRange },
+            { new IntStatInfo { OriginalValue = 5, IntValue = 9, MaxChange = 3 }, StatValidationError.ChangeTooLarge },
+            { new FloatStatInfo { OriginalValue = 5, FloatValue = 6 }, StatValidationError.None },
+            { new FloatStatInfo { OriginalValue = 5, FloatValue = 6, IsReadOnly = true }, StatValidationError.ReadOnly },
+            { new FloatStatInfo { OriginalValue = 5, FloatValue = 4, IsIncrementOnly = true }, StatValidationError.DecreaseNotAllowed },
+            { new FloatStatInfo { OriginalValue = 5, FloatValue = 1, MinValue = 2 }, StatValidationError.OutOfRange },
+            { new FloatStatInfo { OriginalValue = 5, FloatValue = 9, MaxChange = 3 }, StatValidationError.ChangeTooLarge },
+        };
+
+        [Theory]
+        [MemberData(nameof(ValidationCases), DisableDiscoveryEnumeration = true)]
+        public void ValidateStatistic_ReportsTheReasonAndNamesTheStat(StatInfo stat, StatValidationError expected)
+        {
+            stat.Id = "stat_id";
+
+            var result = GameStatsService.ValidateStatistic(stat);
+
+            Assert.Equal(expected, result.Error);
+            Assert.Equal(expected == StatValidationError.None, result.IsValid);
+            if (result.IsValid)
+                Assert.Empty(result.Message);
+            else
+                Assert.Contains("stat_id", result.Message);
+        }
+
+        [Fact]
+        public void RevertStatistic_WritesTheOriginalValueWithoutValidation()
+        {
+            // Going back is a decrease of an increment-only stat and a step beyond MaxChange.
+            var steamClient = new MockSteamUserStats();
+            var service = new GameStatsService(steamClient, 400);
+            steamClient.SetStatValue("i", 150);
+            steamClient.SetStatValue("f", 9f);
+
+            Assert.True(service.RevertStatistic(new IntStatInfo
+                { Id = "i", OriginalValue = 100, IntValue = 150, IsIncrementOnly = true, MaxChange = 1 }));
+            Assert.True(service.RevertStatistic(new FloatStatInfo
+                { Id = "f", OriginalValue = 2f, FloatValue = 9f, IsIncrementOnly = true, MaxChange = 1f }));
+
+            // Debug builds never write to Steam, not even to undo.
+            steamClient.GetStatValue("i", out int i);
+            steamClient.GetStatValue("f", out float f);
+            Assert.Equal(CommonUtilities.AppLogger.IsDebugMode ? 150 : 100, i);
+            Assert.Equal(CommonUtilities.AppLogger.IsDebugMode ? 9f : 2f, f);
+        }
+
+        [Fact]
+        public void StatInfo_Snapshot_IsIndependentOfTheRow()
+        {
+            var row = new IntStatInfo { Id = "s", OriginalValue = 1, IntValue = 2 };
+            int notifications = 0;
+            row.PropertyChanged += (_, _) => notifications++;
+
+            var copy = (IntStatInfo)row.Snapshot();
+            row.IntValue = 3;
+            notifications = 0;
+            copy.IntValue = 4;
+
+            Assert.Equal(3, row.IntValue);
+            Assert.Equal(1, copy.OriginalValue);
+            Assert.Equal(0, notifications);
+        }
+
+        [Theory]
+        [InlineData(400UL, 8, true)]
+        [InlineData(400UL, 2, true)]
+        [InlineData(400UL, 1, false)]  // accepted
+        [InlineData(440UL, 8, false)]  // another game
+        public void UserStatsStoreRejected_IsRaisedOnlyForRefusalsOfThisGame(ulong gameId, int result, bool expected)
+        {
+            var steamClient = new MockSteamUserStats();
+            var service = new GameStatsService(steamClient, 400);
+            var rejections = new List<int>();
+            service.UserStatsStoreRejected += (_, e) => rejections.Add(e.Result);
+
+            Assert.NotNull(steamClient.StoredCallback);
+            steamClient.StoredCallback(new SteamGameClient.UserStatsStored { GameId = gameId, Result = result });
+
+            Assert.Equal(expected ? new[] { result } : Array.Empty<int>(), rejections);
         }
 
         [Fact]

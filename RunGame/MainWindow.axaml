@@ -28,7 +28,7 @@
             <Button x:Name="StoreButton" Content="Store" Click="OnStore">
                 <ToolTip.Tip>
                     <TextBlock MaxWidth="380" TextWrapping="Wrap"
-                               Text="Write the ticked states to Steam. Every achievement whose checkbox differs from its current state is changed to match the checkbox — ticked becomes UNLOCKED, unticked becomes LOCKED. Rows you did not touch are left alone. Edited statistics are written too. Protected (🔒) items cannot be changed. A confirmation dialog lists exactly what will change before anything is written."/>
+                               Text="Write the ticked states to Steam. Every achievement whose checkbox differs from its current state is changed to match the checkbox — ticked becomes UNLOCKED, unticked becomes LOCKED. Rows you did not touch are left alone. Edited statistics are written too while the box on the Statistics tab is ticked. Achievements with a timer are left to their timer. Protected (🔒) items cannot be changed. A confirmation dialog lists exactly what will change before anything is written."/>
                 </ToolTip.Tip>
             </Button>
             <Separator Width="1" Margin="4,4"/>
@@ -42,7 +42,7 @@
             <Button x:Name="LockAllButton" Content="Untick all" Click="OnLockAll">
                 <ToolTip.Tip>
                     <TextBlock MaxWidth="360" TextWrapping="Wrap"
-                               Text="Untick every modifiable (non-protected) achievement, staging a lock for each one that is currently unlocked. Nothing is written until you press Store."/>
+                               Text="Untick every modifiable (non-protected) achievement, staging a lock for each one that is currently unlocked. Nothing is written until you press Store. Scheduled timers stay active; use the Reset Timers buttons to cancel them."/>
                 </ToolTip.Tip>
             </Button>
             <Button x:Name="InvertAllButton" Content="Invert all" Click="OnInvertAll">
@@ -62,7 +62,7 @@
                           Click="OnAutoMouseMove">
                 <ToolTip.Tip>
                     <TextBlock MaxWidth="360" TextWrapping="Wrap"
-                               Text="Toggle: periodically nudge the mouse cursor a few pixels so Steam and the game do not treat you as idle while long unlock timers run. Click again to stop."/>
+                               Text="Toggle: periodically nudge the mouse cursor a few pixels so Steam and the game do not treat you as idle while long unlock timers run. Only works while the RunGame window is in the foreground. Click again to stop."/>
                 </ToolTip.Tip>
             </ToggleButton>
             <ToggleButton x:Name="TimerToggleButton" Content="Start Timer"
@@ -97,12 +97,10 @@
                                       ToolTip.Tip="Show only achievements that are already UNLOCKED. Turning this on turns off 'Show Locked Only'."/>
                         <ComboBox x:Name="LanguageComboBox" PlaceholderText="Language" Width="120" SelectionChanged="OnLanguageChanged"
                                   ToolTip.Tip="Choose the language used for achievement names and descriptions."/>
-                        <ComboBox x:Name="ColumnLayoutComboBox" PlaceholderText="Column Layout" Width="150" SelectionChanged="OnColumnLayoutChanged"
-                                  ToolTip.Tip="Change the on-screen column width preset for easier reading."/>
                         <Button x:Name="SetTimerButton" Content="Set Timer" Click="OnSetTimer">
                             <ToolTip.Tip>
                                 <TextBlock MaxWidth="360" TextWrapping="Wrap"
-                                           Text="Same input as Store — the ticked achievements — but applied at a date/time you pick instead of now, down to 0.1 second. Only ticks that would UNLOCK a locked achievement can be scheduled; ticks stay on while the timer is pending. A game's 'unlock all achievements' achievement is always unlocked last."/>
+                                           Text="Same input as Store — the ticked achievements — but applied at a date/time you pick instead of now, down to 0.1 second. Only ticks that would UNLOCK a locked achievement can be scheduled; ticks stay on while the timer is pending. Ticked achievements that already have a timer keep it; to move timers to a new time, tick only those. A game's 'unlock all achievements' achievement is always unlocked last."/>
                             </ToolTip.Tip>
                         </Button>
                         <Button x:Name="ResetAllTimersButton" Content="Reset All Timers" Click="OnResetAllTimers"
@@ -122,6 +120,7 @@
                          does not have. Single selection is kept for keyboard navigation. -->
                     <ListBox Grid.Row="1" x:Name="AchievementListView"
                              SelectionMode="Single"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto"
                              Margin="10,0,10,10">
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="models:AchievementInfo">
@@ -157,7 +156,9 @@
                                                        Stretch="Uniform"
                                                        HorizontalAlignment="Center"
                                                        VerticalAlignment="Center"/>
+                                                <!-- Placeholder until the icon has loaded. -->
                                                 <TextBlock Text="🏆"
+                                                           IsVisible="{Binding IconImage, Converter={x:Static ObjectConverters.IsNull}}"
                                                            FontSize="20"
                                                            HorizontalAlignment="Center"
                                                            VerticalAlignment="Center"
@@ -238,6 +239,7 @@
                               Margin="0,0,0,10"/>
 
                     <ListBox Grid.Row="1" x:Name="StatisticsListView"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto"
                              IsEnabled="{Binding #EnableStatsEditingCheckBox.IsChecked}">
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="models:StatInfo">
@@ -264,14 +266,13 @@
 
         <!-- Status Bar -->
         <Border Grid.Row="2" Background="{DynamicResource SystemControlBackgroundAltHighBrush}" Padding="10,6">
-            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto">
                 <TextBlock Grid.Column="0" x:Name="StatusLabel" Text="Ready" VerticalAlignment="Center"/>
                 <TextBlock Grid.Column="1" x:Name="DebugModeLabel" Text="" VerticalAlignment="Center"
                            Margin="10,0" FontWeight="Bold" Foreground="{DynamicResource SystemControlForegroundAccentBrush}"/>
                 <TextBlock Grid.Column="2" x:Name="TimerStatusLabel" Text="*" VerticalAlignment="Center" Margin="10,0" FontFamily="Consolas"/>
                 <TextBlock Grid.Column="3" x:Name="CurrentTimeLabel" Text="" VerticalAlignment="Center" Margin="10,0" FontFamily="Consolas"/>
-                <Button Grid.Column="4" x:Name="ClearLogButton" Content="Clear Log" Height="24" Margin="5,0" VerticalAlignment="Center" Click="OnClearLog" IsVisible="False"/>
-                <ProgressBar Grid.Column="5" x:Name="LoadingBar" IsIndeterminate="True" Width="80" Height="16" Margin="10,0" IsVisible="False"/>
+                <ProgressBar Grid.Column="4" x:Name="LoadingBar" IsIndeterminate="True" Width="80" Height="16" Margin="10,0" IsVisible="False"/>
             </Grid>
         </Border>
 

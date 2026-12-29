@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Xml.Linq;
-using System.Threading.Tasks;
-using System.Threading;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Xml;
+using System.Xml.Linq;
 using CommonUtilities;
 
 namespace MyOwnGames.Services
@@ -19,18 +21,24 @@ namespace MyOwnGames.Services
     /// This service stores game data in %LOCALAPPDATA%\AchievoLab\cache\steam_games.xml.
     /// The XML format supports:
     /// - Multiple languages (stores English names + language-specific names)
-    /// - Incremental updates (append games without rewriting entire file)
-    /// - Batch operations (reduces file lock contention)
+    /// - Batch merges (adds or updates games and keeps the names already stored in other languages)
     /// - Metadata tracking (Steam ID, export date, API key hash)
+    ///
+    /// The names can take hours of throttled requests to collect, so the file is never edited in
+    /// place and never deleted: each write goes to a temporary file that then replaces it, and a
+    /// file that belongs to another account or cannot be parsed is renamed and kept.
     ///
     /// Thread safety is ensured via in-process semaphore and cross-process file locking.
     /// Read operations have 30-second timeout, write operations have 60-second timeout.
     /// </remarks>
     public class GameDataService
     {
+        private const string ExportDateFormat = "yyyy-MM-dd HH:mm:ss";
+        private const int MoveAttempts = 5;
+        private static readonly TimeSpan MoveRetryDelay = TimeSpan.FromMilliseconds(100);
+
         /// <summary>
         /// Full path to the XML file storing game data.
-        /// Located at %LOCALAPPDATA%\AchievoLab\cache\steam_games.xml.
         /// </summary>
         private readonly string _xmlFilePath;
 
@@ -41,58 +49,46 @@ namespace MyOwnGames.Services
         private readonly SemaphoreSlim _fileLock = new(1, 1);
 
         /// <summary>
-        /// Cross-process file lock preventing concurrent access from multiple MyOwnGames instances.
-        /// Uses Windows file locking mechanisms to coordinate access across processes.
+        /// Cross-process file lock preventing concurrent access from AnSAM and other MyOwnGames instances.
         /// </summary>
         private readonly CrossProcessFileLock _crossProcessLock;
 
         /// <summary>
-        /// Initializes a new instance of <see cref="GameDataService"/>.
-        /// Creates the cache directory if it doesn't exist and sets up file locking.
+        /// Initializes a new instance of <see cref="GameDataService"/> for the user's
+        /// %LOCALAPPDATA%\AchievoLab\cache folder.
         /// </summary>
-        /// <remarks>
-        /// The constructor:
-        /// - Resolves %LOCALAPPDATA%\AchievoLab\cache path
-        /// - Creates the directory structure if needed
-        /// - Initializes cross-process file lock for steam_games.xml
-        /// </remarks>
         public GameDataService()
+            : this(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AchievoLab", "cache"))
         {
-            var basePath = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var appDataPath = Path.Combine(basePath, "AchievoLab", "cache");
-            Directory.CreateDirectory(appDataPath);
-            _xmlFilePath = Path.Combine(appDataPath, "steam_games.xml");
+        }
+
+        /// <summary>
+        /// Initializes a new instance of <see cref="GameDataService"/> that keeps steam_games.xml in
+        /// <paramref name="cacheDirectory"/>, which is created if needed.
+        /// </summary>
+        public GameDataService(string cacheDirectory)
+        {
+            Directory.CreateDirectory(cacheDirectory);
+            _xmlFilePath = Path.Combine(cacheDirectory, "steam_games.xml");
             _crossProcessLock = new CrossProcessFileLock(_xmlFilePath);
         }
 
         /// <summary>
-        /// Helper for write operations - throws TimeoutException if the cross-process
-        /// lock cannot be acquired within 60 seconds.
+        /// Runs <paramref name="action"/> on the thread pool while holding both locks.
         /// </summary>
-        private async Task<T> WithFileLockAsync<T>(Func<Task<T>> action, bool isWrite = false)
+        /// <exception cref="TimeoutException">The cross-process lock was not free within <paramref name="timeout"/>.</exception>
+        private async Task<T> WithFileLockAsync<T>(TimeSpan timeout, Func<T> action)
         {
-            await _fileLock.WaitAsync();
+            await _fileLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                // Increased read timeout to reduce contention with batch writes
-                var timeout = isWrite ? TimeSpan.FromSeconds(60) : TimeSpan.FromSeconds(30);
-
-                await using var lockHandle = await _crossProcessLock.AcquireHandleAsync(timeout);
+                await using var lockHandle = await _crossProcessLock.AcquireHandleAsync(timeout).ConfigureAwait(false);
                 if (!lockHandle.IsAcquired)
                 {
-                    if (isWrite)
-                    {
-                        throw new TimeoutException("Failed to acquire cross-process file lock for steam_games.xml (write operation)");
-                    }
-
-                    // Read path lost the race for the lock. Returning default! here would
-                    // hand back a null List<T> to call sites that immediately iterate it
-                    // (regression vs. legacy behaviour). Callers that need a safe fallback
-                    // must use WithReadLockAsync(..., fallbackFactory).
-                    AppLogger.LogDebug("Failed to acquire cross-process file lock for steam_games.xml (read operation), returning default");
-                    return default!;
+                    throw new TimeoutException("steam_games.xml is in use by another process.");
                 }
-                return await action();
+                return await Task.Run(action).ConfigureAwait(false);
             }
             finally
             {
@@ -100,117 +96,29 @@ namespace MyOwnGames.Services
             }
         }
 
-        /// <summary>
-        /// Helper for read operations - returns <paramref name="fallbackFactory"/>() if the
-        /// cross-process lock cannot be acquired (instead of silently reading without the lock).
-        /// </summary>
-        private async Task<T> WithReadLockAsync<T>(Func<Task<T>> action, Func<T> fallbackFactory)
-        {
-            await _fileLock.WaitAsync();
-            try
-            {
-                await using var lockHandle = await _crossProcessLock.AcquireHandleAsync(TimeSpan.FromSeconds(30));
-                if (!lockHandle.IsAcquired)
-                {
-                    AppLogger.LogDebug("Failed to acquire cross-process file lock for steam_games.xml (read operation), returning fallback");
-                    return fallbackFactory();
-                }
-                return await action();
-            }
-            finally
-            {
-                _fileLock.Release();
-            }
-        }
+        private Task<T> WithReadLockAsync<T>(Func<T> action) => WithFileLockAsync(TimeSpan.FromSeconds(30), action);
+
+        private Task<T> WithWriteLockAsync<T>(Func<T> action) => WithFileLockAsync(TimeSpan.FromSeconds(60), action);
 
         /// <summary>
-        /// Saves a complete list of games to the XML file, replacing any existing data.
-        /// Stores both English and localized names along with metadata.
-        /// </summary>
-        /// <param name="games">List of Steam games to save.</param>
-        /// <param name="steamId64">Steam ID of the user who owns these games.</param>
-        /// <param name="apiKey">Steam Web API key (will be hashed for privacy).</param>
-        /// <param name="language">Target language for localized names (default: "english").</param>
-        /// <returns>A task representing the asynchronous save operation.</returns>
-        /// <remarks>
-        /// This method creates a new XML file with:
-        /// - SteamID64 and its SHA256 hash
-        /// - Export timestamp
-        /// - Total game count
-        /// - Language identifier
-        /// - API key hash (for verification without storing actual key)
-        /// - Game entries with AppID, playtime, English name, localized name, and icon URL
-        ///
-        /// The operation uses a 60-second timeout for the cross-process file lock.
-        /// </remarks>
-        public async Task SaveGamesToXmlAsync(List<SteamGame> games, string steamId64, string apiKey, string language = "english")
-        {
-            await WithFileLockAsync(async () =>
-            {
-                var root = new XElement("SteamGames",
-                    new XAttribute("SteamID64", steamId64),
-                    new XAttribute("SteamIdHash", GetSteamIdHash(steamId64)),
-                    new XAttribute("ExportDate", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")),
-                    new XAttribute("TotalGames", games.Count),
-                    new XAttribute("Language", language),
-                    new XAttribute("ApiKeyHash", GetApiKeyHash(apiKey)),
-
-                    games.Select(game => new XElement("Game",
-                        new XAttribute("AppID", game.AppId),
-                        new XAttribute("PlaytimeForever", game.PlaytimeForever),
-                        new XElement("NameEN", game.NameEn ?? ""),
-                        new XElement($"Name_{language}", game.NameLocalized ?? ""), // Language-specific name
-                        new XElement("IconURL", game.IconUrl ?? "")
-                    ))
-                );
-
-                await Task.Run(() => root.Save(_xmlFilePath));
-                AppLogger.LogDebug($"Saved {games.Count} games to {_xmlFilePath}");
-                return Task.CompletedTask;
-            }, isWrite: true);
-        }
-
-        /// <summary>
-        /// Appends a single game to the XML file or updates it if it already exists.
-        /// This is a convenience wrapper around <see cref="AppendGamesAsync"/> for backward compatibility.
-        /// </summary>
-        /// <param name="game">Steam game to append or update.</param>
-        /// <param name="steamId64">Steam ID of the user who owns this game.</param>
-        /// <param name="apiKey">Steam Web API key (will be hashed for privacy).</param>
-        /// <param name="language">Target language for localized name (default: "english").</param>
-        /// <returns>A task representing the asynchronous append operation.</returns>
-        /// <remarks>
-        /// For better performance when adding multiple games, use <see cref="AppendGamesAsync"/> instead
-        /// to reduce file lock contention.
-        /// </remarks>
-        public async Task AppendGameAsync(SteamGame game, string steamId64, string apiKey, string language = "english")
-        {
-            // For backward compatibility, use batch with single game
-            await AppendGamesAsync(new[] { game }, steamId64, apiKey, language);
-        }
-
-        /// <summary>
-        /// Batch appends multiple games to reduce file lock contention.
-        /// Much more efficient than calling AppendGameAsync repeatedly.
+        /// Adds games to the XML file, or updates those it already has.
         /// </summary>
         /// <param name="games">Collection of Steam games to append or update.</param>
         /// <param name="steamId64">Steam ID of the user who owns these games.</param>
-        /// <param name="apiKey">Steam Web API key (will be hashed for privacy).</param>
+        /// <param name="apiKey">Steam Web API key (will be masked for privacy).</param>
         /// <param name="language">Target language for localized names (default: "english").</param>
         /// <returns>A task representing the asynchronous batch append operation.</returns>
+        /// <exception cref="InvalidOperationException">The file belongs to another account.</exception>
         /// <remarks>
         /// This method:
         /// - Loads existing XML or creates new if file doesn't exist
         /// - For each game, either updates existing entry or creates new one
         /// - Preserves existing language-specific names when adding new language data
         /// - Updates metadata (Steam ID, export date, total count)
-        /// - Writes entire document atomically
+        /// - Replaces the file atomically
         ///
         /// Multi-language support: Games can have multiple Name_{language} elements.
         /// For example, Name_english, Name_tchinese, Name_japanese.
-        ///
-        /// Performance: This method acquires the file lock once for all games,
-        /// making it much faster than individual AppendGameAsync calls.
         /// </remarks>
         public async Task AppendGamesAsync(IEnumerable<SteamGame> games, string steamId64, string apiKey, string language = "english")
         {
@@ -218,28 +126,22 @@ namespace MyOwnGames.Services
             if (gamesList.Count == 0)
                 return;
 
-            await WithFileLockAsync(async () =>
+            await WithWriteLockAsync(() =>
             {
-                XDocument doc;
-                XElement root;
+                var doc = LoadForWriting();
+                var root = doc.Root!;
 
-                if (File.Exists(_xmlFilePath))
+                // Callers archive another account's list first. Merging into it would leave both
+                // accounts' games in one file with no way to tell them apart.
+                if (BelongsToOtherAccount(root, steamId64))
                 {
-                    doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                    root = doc.Root ?? new XElement("SteamGames");
-                    if (doc.Root == null)
-                        doc.Add(root);
-                }
-                else
-                {
-                    root = new XElement("SteamGames");
-                    doc = new XDocument(root);
+                    throw new InvalidOperationException("The saved game list belongs to another Steam account.");
                 }
 
                 // Update metadata
                 root.SetAttributeValue("SteamID64", steamId64);
                 root.SetAttributeValue("SteamIdHash", GetSteamIdHash(steamId64));
-                root.SetAttributeValue("ExportDate", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                root.SetAttributeValue("ExportDate", DateTime.Now.ToString(ExportDateFormat, CultureInfo.InvariantCulture));
                 root.SetAttributeValue("Language", language);
                 root.SetAttributeValue("ApiKeyHash", GetApiKeyHash(apiKey));
 
@@ -247,272 +149,107 @@ namespace MyOwnGames.Services
                 foreach (var game in gamesList)
                 {
                     // Check if game already exists
-                    var existing = root.Elements("Game")
-                        .FirstOrDefault(x => x.Attribute("AppID")?.Value == game.AppId.ToString());
+                    var element = root.Elements("Game")
+                        .FirstOrDefault(x => x.Attribute("AppID")?.Value == game.AppId.ToString(CultureInfo.InvariantCulture));
 
-                    if (existing != null)
+                    if (element == null)
                     {
-                        // Update existing game with new language data
-                        existing.SetAttributeValue("PlaytimeForever", game.PlaytimeForever);
-
-                        // Update or add English name
-                        var nameEnElement = existing.Element("NameEN");
-                        if (nameEnElement != null)
-                            nameEnElement.Value = game.NameEn ?? string.Empty;
-                        else
-                            existing.Add(new XElement("NameEN", game.NameEn ?? string.Empty));
-
-                        // Update or add language-specific name
-                        var langElementName = $"Name_{language}";
-                        var langElement = existing.Element(langElementName);
-                        if (langElement != null)
-                            langElement.Value = game.NameLocalized ?? string.Empty;
-                        else
-                            existing.Add(new XElement(langElementName, game.NameLocalized ?? string.Empty));
-
-                        // Update or add icon URL
-                        var iconElement = existing.Element("IconURL");
-                        if (iconElement != null)
-                            iconElement.Value = game.IconUrl ?? string.Empty;
-                        else
-                            existing.Add(new XElement("IconURL", game.IconUrl ?? string.Empty));
+                        element = new XElement("Game", new XAttribute("AppID", game.AppId));
+                        root.Add(element);
                     }
-                    else
-                    {
-                        // Create new game element
-                        var gameElement = new XElement("Game",
-                            new XAttribute("AppID", game.AppId),
-                            new XAttribute("PlaytimeForever", game.PlaytimeForever),
-                            new XElement("NameEN", game.NameEn ?? string.Empty),
-                            new XElement($"Name_{language}", game.NameLocalized ?? string.Empty),
-                            new XElement("IconURL", game.IconUrl ?? string.Empty)
-                        );
 
-                        root.Add(gameElement);
-                    }
+                    element.SetAttributeValue("PlaytimeForever", game.PlaytimeForever);
+                    element.SetElementValue("NameEN", RemoveInvalidXmlChars(game.NameEn));
+                    element.SetElementValue($"Name_{language}", RemoveInvalidXmlChars(game.NameLocalized));
+                    element.SetElementValue("IconURL", RemoveInvalidXmlChars(game.IconUrl));
                 }
 
                 // Update total count
                 root.SetAttributeValue("TotalGames", root.Elements("Game").Count());
 
-                await Task.Run(() => doc.Save(_xmlFilePath));
+                SaveDocument(doc);
                 AppLogger.LogDebug($"Batch appended {gamesList.Count} games to {_xmlFilePath}");
-                return Task.CompletedTask;
-            }, isWrite: true);
+                return true;
+            }).ConfigureAwait(false);
         }
 
         /// <summary>
-        /// Loads all games from the XML file, returning a simplified list with English and legacy localized names.
-        /// </summary>
-        /// <returns>List of Steam games with English names and legacy localized names, or empty list if file doesn't exist.</returns>
-        /// <remarks>
-        /// This method returns <see cref="SteamGame"/> objects with:
-        /// - AppID, playtime, English name, icon URL
-        /// - NameLocalized field populated from legacy NameLocalized element (backward compatibility)
-        ///
-        /// For multi-language support with access to all language-specific names,
-        /// use <see cref="LoadGamesWithLanguagesAsync"/> instead.
-        ///
-        /// The operation uses a 30-second timeout for the cross-process file lock.
-        /// Returns empty list on error or if file doesn't exist.
-        /// </remarks>
-        public async Task<List<SteamGame>> LoadGamesFromXmlAsync()
-        {
-            return await WithReadLockAsync(async () =>
-            {
-                try
-                {
-                    if (!File.Exists(_xmlFilePath))
-                        return new List<SteamGame>();
-
-                    var doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                    var games = doc.Root?.Elements("Game")
-                        .Select(element => new SteamGame
-                        {
-                            AppId = int.Parse(element.Attribute("AppID")?.Value ?? "0"),
-                            PlaytimeForever = int.Parse(element.Attribute("PlaytimeForever")?.Value ?? "0"),
-                            NameEn = element.Element("NameEN")?.Value ?? "",
-                            // Legacy fallback - try NameLocalized first, then use English
-                            NameLocalized = element.Element("NameLocalized")?.Value ??
-                                          element.Element("NameEN")?.Value ?? "",
-                            IconUrl = element.Element("IconURL")?.Value ?? ""
-                        })
-                        .ToList() ?? new List<SteamGame>();
-
-                    AppLogger.LogDebug($"Loaded {games.Count} games from {_xmlFilePath}");
-                    return games;
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error loading games from XML: {ex.Message}");
-                    return new List<SteamGame>();
-                }
-            }, () => new List<SteamGame>());
-        }
-
-        /// <summary>
-        /// Loads games with multi-language support
+        /// Loads the saved games for display. Returns an empty list if the file doesn't exist or
+        /// cannot be read.
         /// </summary>
         public async Task<List<MultiLanguageGameData>> LoadGamesWithLanguagesAsync()
         {
-            return await WithReadLockAsync(async () =>
+            try
             {
-                try
-                {
-                    if (!File.Exists(_xmlFilePath))
-                        return new List<MultiLanguageGameData>();
-
-                    var doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                    var games = doc.Root?.Elements("Game")
-                        .Select(element =>
-                        {
-                            var gameData = new MultiLanguageGameData
-                            {
-                                AppId = int.Parse(element.Attribute("AppID")?.Value ?? "0"),
-                                PlaytimeForever = int.Parse(element.Attribute("PlaytimeForever")?.Value ?? "0"),
-                                NameEn = element.Element("NameEN")?.Value ?? "",
-                                IconUrl = element.Element("IconURL")?.Value ?? "",
-                                LocalizedNames = new Dictionary<string, string>()
-                            };
-
-                            // Load all language-specific names
-                            foreach (var nameElement in element.Elements().Where(e => e.Name.LocalName.StartsWith("Name_")))
-                            {
-                                var language = nameElement.Name.LocalName.Substring(5); // Remove "Name_" prefix
-                                gameData.LocalizedNames[language] = nameElement.Value;
-                            }
-
-                            // Legacy support - if NameLocalized exists, treat as unknown language
-                            var legacyLocalized = element.Element("NameLocalized")?.Value;
-                            if (!string.IsNullOrEmpty(legacyLocalized))
-                            {
-                                gameData.LocalizedNames["legacy"] = legacyLocalized;
-                            }
-
-                            return gameData;
-                        })
-                        .ToList() ?? new List<MultiLanguageGameData>();
-
-                    AppLogger.LogDebug($"Loaded {games.Count} games with multi-language support from {_xmlFilePath}");
-                    return games;
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error loading multi-language games from XML: {ex.Message}");
-                    return new List<MultiLanguageGameData>();
-                }
-            }, () => new List<MultiLanguageGameData>());
+                return await WithReadLockAsync(() =>
+                    File.Exists(_xmlFilePath) ? ReadGames(XDocument.Load(_xmlFilePath).Root) : new List<MultiLanguageGameData>())
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError($"Error loading saved games from {_xmlFilePath}", ex);
+                return new List<MultiLanguageGameData>();
+            }
         }
 
         /// <summary>
-        /// Loads the set of AppIDs that have already been retrieved and the expected total game count.
-        /// Used to track progress during incremental game data retrieval.
+        /// Loads the saved games that a scan for <paramref name="steamId64"/> can build on.
         /// </summary>
         /// <returns>
-        /// A tuple containing:
-        /// - AppIds: HashSet of already-retrieved AppIDs
-        /// - ExpectedTotal: Expected total number of games (calculated from Remaining attribute or TotalGames attribute)
+        /// The games and false, or an empty list and true when the file belongs to another account.
         /// </returns>
         /// <remarks>
-        /// This method is used during incremental retrieval to:
-        /// - Skip games that have already been retrieved
-        /// - Calculate progress percentage (retrieved count / expected total)
-        ///
-        /// The expected total is calculated from:
-        /// 1. "Remaining" attribute (if present): current count + remaining = total
-        /// 2. "TotalGames" attribute (fallback)
-        ///
-        /// Returns empty set and null if file doesn't exist or on error.
-        /// The operation uses a 30-second timeout for the cross-process file lock.
+        /// Throws when the file exists but cannot be read right now. Reporting it as empty instead
+        /// would hide whose list it is and repeat hours of lookups. An unparseable file does count
+        /// as empty: the next write sets it aside.
         /// </remarks>
-        public async Task<(ISet<int> AppIds, int? ExpectedTotal)> LoadRetrievedAppIdsAsync()
+        public Task<(List<MultiLanguageGameData> Games, bool BelongsToOtherAccount)> LoadForScanAsync(string steamId64)
         {
-            return await WithReadLockAsync<(ISet<int> AppIds, int? ExpectedTotal)>(async () =>
+            return WithReadLockAsync(() =>
             {
-                ISet<int> appIds = new HashSet<int>();
-                int? expectedTotal = null;
+                if (!File.Exists(_xmlFilePath))
+                    return (new List<MultiLanguageGameData>(), false);
 
                 try
                 {
-                    if (!File.Exists(_xmlFilePath))
-                        return (appIds, null);
-
-                    var doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                    var root = doc.Root;
-                    if (root == null) return (appIds, null);
-
-                    appIds = root.Elements("Game")
-                        .Select(e => int.Parse(e.Attribute("AppID")?.Value ?? "0"))
-                        .ToHashSet();
-
-                    if (int.TryParse(root.Attribute("Remaining")?.Value, out var remaining))
-                    {
-                        expectedTotal = appIds.Count + remaining;
-                    }
-                    else if (int.TryParse(root.Attribute("TotalGames")?.Value, out var total))
-                    {
-                        expectedTotal = total;
-                    }
+                    var root = XDocument.Load(_xmlFilePath).Root;
+                    return BelongsToOtherAccount(root, steamId64)
+                        ? (new List<MultiLanguageGameData>(), true)
+                        : (ReadGames(root), false);
                 }
-                catch (Exception ex)
+                catch (XmlException ex)
                 {
-                    AppLogger.LogDebug($"Error loading retrieved app IDs: {ex.Message}");
+                    AppLogger.LogError($"{_xmlFilePath} is damaged", ex);
+                    return (new List<MultiLanguageGameData>(), false);
                 }
-
-                return (appIds, expectedTotal);
-            }, () => (new HashSet<int>(), null));
+            });
         }
 
         /// <summary>
-        /// Updates the "Remaining" attribute in the XML file to track how many games are left to retrieve.
-        /// Used during incremental game data retrieval to update progress.
+        /// Renames the saved list out of the way if it belongs to an account other than
+        /// <paramref name="steamId64"/>, so that a new list can be started.
         /// </summary>
-        /// <param name="remaining">Number of games remaining to retrieve. If 0 or negative, the attribute is removed.</param>
-        /// <returns>A task representing the asynchronous update operation.</returns>
-        /// <remarks>
-        /// This method:
-        /// - Loads existing XML or creates new if file doesn't exist
-        /// - Sets or removes the "Remaining" attribute based on the value
-        /// - Preserves all other data and attributes
-        ///
-        /// Used in conjunction with <see cref="LoadRetrievedAppIdsAsync"/> to track retrieval progress.
-        /// The operation uses a 60-second timeout for the cross-process file lock.
-        /// </remarks>
-        public async Task UpdateRemainingCountAsync(int remaining)
+        /// <returns>Path of the backup, or null if there was nothing to set aside.</returns>
+        /// <remarks>Failures are thrown: carrying on would mix two accounts in one file.</remarks>
+        public Task<string?> ArchiveOtherAccountAsync(string steamId64)
         {
-            await WithFileLockAsync(async () =>
+            return WithWriteLockAsync(() =>
             {
+                if (!File.Exists(_xmlFilePath))
+                    return null;
+
                 try
                 {
-                    XDocument doc;
-                    XElement root;
-
-                    if (File.Exists(_xmlFilePath))
-                    {
-                        doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                        root = doc.Root ?? new XElement("SteamGames");
-                        if (doc.Root == null)
-                            doc.Add(root);
-                    }
-                    else
-                    {
-                        root = new XElement("SteamGames");
-                        doc = new XDocument(root);
-                    }
-
-                    if (remaining > 0)
-                        root.SetAttributeValue("Remaining", remaining);
-                    else
-                        root.Attribute("Remaining")?.Remove();
-
-                    await Task.Run(() => doc.Save(_xmlFilePath));
+                    if (!BelongsToOtherAccount(XDocument.Load(_xmlFilePath).Root, steamId64))
+                        return null;
                 }
-                catch (Exception ex)
+                catch (XmlException)
                 {
-                    AppLogger.LogDebug($"Error updating remaining count: {ex.Message}");
+                    return null; // the next write sets a damaged file aside
                 }
-                return Task.CompletedTask;
-            }, isWrite: true);
+
+                return (string?)SetAside("backup");
+            });
         }
 
         /// <summary>
@@ -521,95 +258,52 @@ namespace MyOwnGames.Services
         /// <returns>
         /// A <see cref="GameExportInfo"/> object containing metadata, or null if file doesn't exist or on error.
         /// </returns>
-        /// <remarks>
-        /// The returned <see cref="GameExportInfo"/> includes:
-        /// - SteamID64: The Steam ID that owns these games
-        /// - SteamIdHash: SHA256 hash of the Steam ID
-        /// - ExportDate: When the data was last exported
-        /// - TotalGames: Total number of games stored
-        /// - Language: Language used for localized names
-        /// - ApiKeyHash: Masked API key (e.g., "ABCD****WXYZ")
-        ///
-        /// This is useful for:
-        /// - Verifying the data is for the correct Steam account
-        /// - Checking if data needs to be refreshed
-        /// - Displaying export metadata to the user
-        ///
-        /// The operation uses a 30-second timeout for the cross-process file lock.
-        /// </remarks>
         public async Task<GameExportInfo?> GetExportInfoAsync()
         {
-            return await WithReadLockAsync<GameExportInfo?>(async () =>
+            try
             {
-                try
+                return await WithReadLockAsync(() =>
                 {
                     if (!File.Exists(_xmlFilePath))
-                        return (GameExportInfo?)null;
+                        return null;
 
-                    var doc = await Task.Run(() => XDocument.Load(_xmlFilePath));
-                    var root = doc.Root;
-                    if (root == null) return (GameExportInfo?)null;
+                    var root = XDocument.Load(_xmlFilePath).Root;
+                    if (root == null)
+                        return null;
 
-                    return (GameExportInfo?)new GameExportInfo
+                    // A bad date or count must not hide the rest.
+                    return new GameExportInfo
                     {
                         SteamId64 = root.Attribute("SteamID64")?.Value ?? "",
                         SteamIdHash = root.Attribute("SteamIdHash")?.Value ?? "",
-                        ExportDate = DateTime.Parse(root.Attribute("ExportDate")?.Value ?? DateTime.MinValue.ToString()),
-                        TotalGames = int.Parse(root.Attribute("TotalGames")?.Value ?? "0"),
+                        ExportDate = DateTime.TryParseExact(root.Attribute("ExportDate")?.Value, ExportDateFormat,
+                            CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ? date : null,
+                        TotalGames = ParseInt(root.Attribute("TotalGames")),
                         Language = root.Attribute("Language")?.Value ?? "english",
                         ApiKeyHash = root.Attribute("ApiKeyHash")?.Value ?? ""
                     };
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"Error getting export info: {ex.Message}");
-                    return (GameExportInfo?)null;
-                }
-            }, () => null);
+                }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogError($"Error reading export info from {_xmlFilePath}", ex);
+                return null;
+            }
         }
 
         /// <summary>
         /// Gets the full path to the XML file used for storing game data.
         /// </summary>
-        /// <returns>Full path to steam_games.xml in %LOCALAPPDATA%\AchievoLab\cache.</returns>
         public string GetXmlFilePath() => _xmlFilePath;
 
         /// <summary>
-        /// Deletes the XML file containing all game data.
-        /// Used when the user wants to clear cached data or switch Steam accounts.
-        /// </summary>
-        /// <remarks>
-        /// This operation does not use file locking, so it should only be called
-        /// when no other operations are in progress. Errors are logged but not thrown.
-        /// </remarks>
-        public void ClearGameData()
-        {
-            try
-            {
-                if (File.Exists(_xmlFilePath))
-                {
-                    File.Delete(_xmlFilePath);
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error clearing game data: {ex.Message}");
-            }
-        }
-
-        /// <summary>
-        /// Computes a SHA256 hash of the Steam ID for privacy-preserving storage.
+        /// Computes a SHA256 hash of the Steam ID.
         /// Used to verify data ownership without exposing the actual Steam ID.
         /// </summary>
         /// <param name="steamId64">Steam ID to hash (17-digit number).</param>
         /// <returns>Lowercase hexadecimal SHA256 hash of the Steam ID.</returns>
-        public string GetSteamIdHash(string steamId64)
-        {
-            using var sha = SHA256.Create();
-            var bytes = Encoding.UTF8.GetBytes(steamId64);
-            var hash = sha.ComputeHash(bytes);
-            return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
-        }
+        public static string GetSteamIdHash(string steamId64) =>
+            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(steamId64)));
 
         /// <summary>
         /// Creates a masked representation of the API key for privacy.
@@ -617,16 +311,171 @@ namespace MyOwnGames.Services
         /// </summary>
         /// <param name="apiKey">Steam Web API key to mask.</param>
         /// <returns>Masked API key in format "ABCD****WXYZ" or "****" if key is too short.</returns>
-        /// <remarks>
-        /// This prevents the actual API key from being stored in the XML file
-        /// while still allowing verification that the same key was used.
-        /// </remarks>
-        private string GetApiKeyHash(string apiKey)
+        private static string GetApiKeyHash(string apiKey)
         {
             // Simple hash for privacy - don't store actual API key
             return apiKey.Length > 8 ?
                 $"{apiKey.Substring(0, 4)}****{apiKey.Substring(apiKey.Length - 4)}" :
                 "****";
+        }
+
+        private static bool BelongsToOtherAccount(XElement? root, string steamId64)
+        {
+            var hash = root?.Attribute("SteamIdHash")?.Value;
+            if (string.IsNullOrEmpty(hash))
+            {
+                // Without a hash, go by the ID. A file with neither has no known owner.
+                var savedId = root?.Attribute("SteamID64")?.Value;
+                return !string.IsNullOrEmpty(savedId) && savedId != steamId64;
+            }
+
+            return !string.Equals(hash, GetSteamIdHash(steamId64), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static List<MultiLanguageGameData> ReadGames(XElement? root)
+        {
+            var games = new List<MultiLanguageGameData>();
+
+            foreach (var element in root?.Elements("Game") ?? Enumerable.Empty<XElement>())
+            {
+                // One unusable row must not hide the rest of the list.
+                var appId = ParseInt(element.Attribute("AppID"));
+                if (appId <= 0)
+                    continue;
+
+                var gameData = new MultiLanguageGameData
+                {
+                    AppId = appId,
+                    PlaytimeForever = ParseInt(element.Attribute("PlaytimeForever")),
+                    NameEn = element.Element("NameEN")?.Value ?? "",
+                    IconUrl = element.Element("IconURL")?.Value ?? ""
+                };
+
+                // Load all language-specific names
+                foreach (var nameElement in element.Elements().Where(e => e.Name.LocalName.StartsWith("Name_", StringComparison.Ordinal)))
+                {
+                    var language = nameElement.Name.LocalName.Substring(5); // Remove "Name_" prefix
+                    gameData.LocalizedNames[language] = nameElement.Value;
+                }
+
+                // Legacy support - if NameLocalized exists, treat as unknown language
+                var legacyLocalized = element.Element("NameLocalized")?.Value;
+                if (!string.IsNullOrEmpty(legacyLocalized))
+                {
+                    gameData.LocalizedNames["legacy"] = legacyLocalized;
+                }
+
+                games.Add(gameData);
+            }
+
+            return games;
+        }
+
+        private static int ParseInt(XAttribute? attribute) =>
+            int.TryParse(attribute?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : 0;
+
+        /// <summary>
+        /// Loads the document to update, or starts a new one. Call only while holding the write lock.
+        /// </summary>
+        private XDocument LoadForWriting()
+        {
+            if (File.Exists(_xmlFilePath))
+            {
+                try
+                {
+                    return XDocument.Load(_xmlFilePath);
+                }
+                catch (XmlException ex)
+                {
+                    // Only real damage counts. Any other exception may be a passing lock, and the
+                    // data behind it is probably fine.
+                    AppLogger.LogError($"{_xmlFilePath} is damaged; keeping it aside and starting a new list", ex);
+                    SetAside("corrupt");
+                }
+            }
+
+            return new XDocument(new XElement("SteamGames"));
+        }
+
+        /// <summary>
+        /// Replaces the file with <paramref name="doc"/>. The old content stays in place until the
+        /// new content is complete on disk. Call only while holding the write lock.
+        /// </summary>
+        private void SaveDocument(XDocument doc)
+        {
+            var tempPath = $"{_xmlFilePath}.{Environment.ProcessId}.tmp";
+            try
+            {
+                using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    doc.Save(stream);
+                    stream.Flush(flushToDisk: true);
+                }
+                MoveWithRetry(tempPath, _xmlFilePath, overwrite: true);
+            }
+            catch
+            {
+                try { File.Delete(tempPath); }
+                catch (Exception ex) { AppLogger.LogDebug($"Could not delete {tempPath}: {ex.Message}"); }
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Renames the file to a name that is not in use yet, so an earlier one is never replaced.
+        /// </summary>
+        private string SetAside(string reason)
+        {
+            var target = $"{_xmlFilePath}.{reason}-{DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)}";
+            var unique = target;
+            for (int i = 2; File.Exists(unique); i++)
+            {
+                unique = $"{target}-{i}";
+            }
+
+            MoveWithRetry(_xmlFilePath, unique, overwrite: false);
+            AppLogger.LogInfo($"Kept the previous {_xmlFilePath} as {unique}");
+            return unique;
+        }
+
+        private static void MoveWithRetry(string source, string target, bool overwrite)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(source, target, overwrite);
+                    return;
+                }
+                catch (Exception ex) when (attempt < MoveAttempts && ex is IOException or UnauthorizedAccessException)
+                {
+                    // Something that ignores the lock file, such as a virus scanner, has it open.
+                    Thread.Sleep(MoveRetryDelay);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Drops the characters XML cannot hold. A single one in a game name makes the save fail.
+        /// </summary>
+        private static string RemoveInvalidXmlChars(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return string.Empty;
+
+            var clean = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (XmlConvert.IsXmlChar(text[i]))
+                {
+                    clean.Append(text[i]);
+                }
+                else if (i + 1 < text.Length && XmlConvert.IsXmlSurrogatePair(text[i + 1], text[i]))
+                {
+                    clean.Append(text[i]).Append(text[++i]);
+                }
+            }
+            return clean.ToString();
         }
     }
 
@@ -642,14 +491,14 @@ namespace MyOwnGames.Services
         public string SteamId64 { get; set; } = "";
 
         /// <summary>
-        /// Gets or sets the SHA256 hash of the Steam ID for verification without exposing the actual ID.
+        /// Gets or sets the SHA256 hash of the Steam ID.
         /// </summary>
         public string SteamIdHash { get; set; } = "";
 
         /// <summary>
-        /// Gets or sets the date and time when the game data was exported.
+        /// Gets or sets the date and time when the game data was exported, or null if unknown.
         /// </summary>
-        public DateTime ExportDate { get; set; }
+        public DateTime? ExportDate { get; set; }
 
         /// <summary>
         /// Gets or sets the total number of games in the collection.
@@ -667,5 +516,19 @@ namespace MyOwnGames.Services
         /// Format: "ABCD****WXYZ" (only first and last 4 characters visible).
         /// </summary>
         public string ApiKeyHash { get; set; } = "";
+
+        /// <summary>
+        /// Builds the status text shown after the saved games were loaded at startup.
+        /// </summary>
+        public static string DescribeSavedGames(int count, GameExportInfo? info)
+        {
+            if (count == 0)
+                return "Ready. Enter Steam API Key and SteamID to fetch your games.";
+
+            var details = info?.ExportDate is { } date
+                ? $" (exported: {date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}, language: {info.Language})"
+                : "";
+            return $"Loaded {count} saved games{details}";
+        }
     }
 }

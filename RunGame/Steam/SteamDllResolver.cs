@@ -1,13 +1,10 @@
-using System;
-using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace RunGame.Steam
 {
     /// <summary>
-    /// Registers a single DLL import resolver for the RunGame assembly.
-    /// Combines resolution for both steamclient64.dll and steam_api64.dll
-    /// since .NET only allows one resolver per assembly.
+    /// Registers the steamclient64.dll import resolver for the RunGame assembly.
+    /// .NET allows only one resolver per assembly, so registration happens once.
     /// </summary>
     internal static class SteamDllResolver
     {
@@ -20,20 +17,10 @@ namespace RunGame.Steam
             lock (_lock)
             {
                 if (_registered) return;
-                NativeLibrary.SetDllImportResolver(typeof(SteamDllResolver).Assembly, CombinedResolver);
+                NativeLibrary.SetDllImportResolver(
+                    typeof(SteamDllResolver).Assembly, CommonUtilities.SteamPathResolver.ResolveSteamClientDll);
                 _registered = true;
             }
-        }
-
-        private static IntPtr CombinedResolver(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
-        {
-            // Try steamclient64 resolver first
-            var result = CommonUtilities.SteamPathResolver.ResolveSteamClientDll(libraryName, assembly, searchPath);
-            if (result != IntPtr.Zero)
-                return result;
-
-            // Then try steam_api64 resolver
-            return ModernSteamClient.ResolveSteamApi(libraryName, assembly, searchPath);
         }
     }
 }

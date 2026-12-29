@@ -30,6 +30,14 @@ namespace CommonUtilities
         // session and share %LOCALAPPDATA%\AchievoLab\settings.json.
         private const string SettingsMutexName = @"Local\AchievoLab_settings_json";
 
+        private const int IoAttempts = 5;
+
+        /// <summary>
+        /// Pause between attempts at a file another process has open. Replaceable so tests can
+        /// release the file at a known attempt instead of racing a clock.
+        /// </summary>
+        internal Action RetryDelay { get; set; } = static () => Thread.Sleep(50);
+
         /// <summary>
         /// Initializes the service and loads settings from the JSON file.
         /// Safe to call multiple times - will only initialize once.
@@ -76,39 +84,54 @@ namespace CommonUtilities
         /// so the user can still save new settings, rather than hitting the same failure on every
         /// start with no way to recover from inside the app.
         /// </remarks>
-        private static Dictionary<string, string> LoadSettingsFile(string path)
+        private Dictionary<string, string> LoadSettingsFile(string path)
         {
-            if (!File.Exists(path))
+            try
             {
+                return ReadSettingsFile(path);
+            }
+            catch (JsonException ex)
+            {
+                AppLogger.LogDebug($"ApplicationSettingsService: settings.json is corrupt ({ex.Message}); starting fresh.");
+                try { File.Move(path, path + ".corrupt", overwrite: true); }
+                catch (Exception moveEx)
+                {
+                    AppLogger.LogDebug($"ApplicationSettingsService: could not set the corrupt file aside: {moveEx.Message}");
+                }
                 return new Dictionary<string, string>();
             }
+        }
 
-            const int attempts = 3;
-            for (int attempt = 0; ; attempt++)
+        /// <summary>
+        /// Reads settings.json, retrying while another process has it open. A missing file is empty.
+        /// </summary>
+        private Dictionary<string, string> ReadSettingsFile(string path)
+        {
+            string? json = null;
+            RetryWhileFileInUse(() => json = File.Exists(path) ? File.ReadAllText(path) : null);
+
+            return json == null
+                ? new Dictionary<string, string>()
+                : JsonSerializer.Deserialize(json, SettingsJsonContext.Default.DictionaryStringString)
+                  ?? new Dictionary<string, string>();
+        }
+
+        /// <summary>
+        /// Runs a file operation, retrying the errors Windows reports while another process has the
+        /// file open. The last failure is thrown to the caller.
+        /// </summary>
+        private void RetryWhileFileInUse(Action operation)
+        {
+            for (int attempt = 1; ; attempt++)
             {
                 try
                 {
-                    var json = File.ReadAllText(path);
-                    return JsonSerializer.Deserialize(json, SettingsJsonContext.Default.DictionaryStringString)
-                           ?? new Dictionary<string, string>();
+                    operation();
+                    return;
                 }
-                catch (JsonException ex)
+                catch (Exception ex) when (attempt < IoAttempts && (ex is IOException || ex is UnauthorizedAccessException))
                 {
-                    AppLogger.LogDebug($"ApplicationSettingsService: settings.json is corrupt ({ex.Message}); starting fresh.");
-                    try { File.Move(path, path + ".corrupt", overwrite: true); }
-                    catch (Exception moveEx)
-                    {
-                        AppLogger.LogDebug($"ApplicationSettingsService: could not set the corrupt file aside: {moveEx.Message}");
-                    }
-                    return new Dictionary<string, string>();
-                }
-                catch (IOException) when (attempt < attempts - 1)
-                {
-                    Thread.Sleep(50);
-                }
-                catch (UnauthorizedAccessException) when (attempt < attempts - 1)
-                {
-                    Thread.Sleep(50);
+                    RetryDelay();
                 }
             }
         }
@@ -235,6 +258,10 @@ namespace CommonUtilities
         /// <summary>
         /// Attempts to write a string value to settings.
         /// </summary>
+        /// <returns>
+        /// True once the value is on disk. On false the value is still used by this instance and
+        /// is written together with the next successful save.
+        /// </returns>
         public bool TrySetString(string key, string value)
         {
             Initialize();
@@ -249,9 +276,8 @@ namespace CommonUtilities
                     _settings[key] = value;
                     _dirtyKeys.Add(key);
                     _removedKeys.Remove(key);
-                    Save();
+                    return Save();
                 }
-                return true;
             }
             catch (Exception ex)
             {
@@ -287,6 +313,7 @@ namespace CommonUtilities
         /// <summary>
         /// Attempts to remove a value from settings.
         /// </summary>
+        /// <returns>True once the removal is on disk.</returns>
         public bool TryRemove(string key)
         {
             Initialize();
@@ -301,9 +328,8 @@ namespace CommonUtilities
                     _settings.Remove(key);
                     _removedKeys.Add(key);
                     _dirtyKeys.Remove(key);
-                    Save();
+                    return Save();
                 }
-                return true;
             }
             catch (Exception ex)
             {
@@ -339,10 +365,13 @@ namespace CommonUtilities
         /// running AchievoLab executable from reverting keys (e.g. another window's
         /// placement, or Theme/Language) saved by a sibling process that shares the file.
         /// </summary>
-        private void Save()
+        /// <returns>
+        /// True if the file was written. On false the changes stay marked, so the next save retries them.
+        /// </returns>
+        private bool Save()
         {
             if (_settings == null || _settingsFilePath == null)
-                return;
+                return false;
 
             lock (_writeLock)
             {
@@ -366,19 +395,13 @@ namespace CommonUtilities
                     Dictionary<string, string> merged;
                     try
                     {
-                        if (File.Exists(_settingsFilePath))
-                        {
-                            var existingJson = File.ReadAllText(_settingsFilePath);
-                            merged = JsonSerializer.Deserialize(existingJson, SettingsJsonContext.Default.DictionaryStringString)
-                                     ?? new Dictionary<string, string>();
-                        }
-                        else
-                        {
-                            merged = new Dictionary<string, string>();
-                        }
+                        merged = ReadSettingsFile(_settingsFilePath);
                     }
-                    catch (Exception ex)
+                    catch (JsonException ex)
                     {
+                        // Only corrupt content justifies the in-memory copy. A file that merely can't
+                        // be read right now may hold newer sibling keys this copy would revert, so
+                        // that error fails the save instead.
                         AppLogger.LogDebug($"ApplicationSettingsService: re-read failed, using in-memory copy: {ex.Message}");
                         merged = new Dictionary<string, string>(_settings);
                     }
@@ -403,7 +426,8 @@ namespace CommonUtilities
                     try
                     {
                         File.WriteAllText(tempPath, json);
-                        File.Move(tempPath, _settingsFilePath, overwrite: true);
+                        // Windows refuses to replace a file that a starting sibling is reading.
+                        RetryWhileFileInUse(() => File.Move(tempPath, _settingsFilePath, overwrite: true));
                     }
                     catch
                     {
@@ -415,10 +439,12 @@ namespace CommonUtilities
                     _settings = merged;
                     _dirtyKeys.Clear();
                     _removedKeys.Clear();
+                    return true;
                 }
                 catch (Exception ex)
                 {
                     AppLogger.LogDebug($"ApplicationSettingsService: Error saving settings: {ex.Message}");
+                    return false;
                 }
                 finally
                 {

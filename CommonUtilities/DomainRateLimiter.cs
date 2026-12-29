@@ -7,7 +7,7 @@ namespace CommonUtilities
 {
     /// <summary>
     /// Rate limiter that throttles requests per-domain with a base delay plus jitter and
-    /// globally using a token bucket. Also enforces single concurrent request per domain.
+    /// globally using a token bucket. Also limits concurrent requests per domain.
     /// </summary>
     internal class DomainRateLimiter : IDisposable
     {
@@ -60,7 +60,7 @@ namespace CommonUtilities
 
         /// <summary>
         /// Waits until a request is allowed for the given URI based on domain and global limits.
-        /// Also enforces single concurrent request per domain.
+        /// Also limits concurrent requests per domain.
         /// </summary>
         public async Task WaitAsync(Uri uri, CancellationToken cancellationToken)
         {
@@ -218,19 +218,40 @@ namespace CommonUtilities
                     _domainExtraDelay[host] = computed;
                 }
 
-                // Release the domain semaphore
-                if (_domainSemaphores.TryGetValue(host, out var semaphore))
+                ReleaseDomainSemaphore(host);
+            }
+        }
+
+        /// <summary>
+        /// Releases the domain semaphore for a request that was abandoned before its outcome was known,
+        /// leaving the domain's failure count and delay as they are.
+        /// </summary>
+        public void ReleaseWithoutOutcome(Uri uri)
+        {
+            var host = uri.Host;
+            lock (_lock)
+            {
+                _lastCall[host] = DateTime.UtcNow;
+                ReleaseDomainSemaphore(host);
+            }
+        }
+
+        /// <summary>
+        /// Releases the semaphore guarding a host. The caller must hold <see cref="_lock"/>.
+        /// </summary>
+        private void ReleaseDomainSemaphore(string host)
+        {
+            if (_domainSemaphores.TryGetValue(host, out var semaphore))
+            {
+                try
                 {
-                    try
-                    {
-                        semaphore.Release();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        // CRITICAL: Semaphore was disposed during language switch or app shutdown
-                        // This is expected when downloads complete after language switch starts
-                        AppLogger.LogDebug($"Domain semaphore for {host} already disposed, skipping release");
-                    }
+                    semaphore.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // CRITICAL: Semaphore was disposed during language switch or app shutdown
+                    // This is expected when downloads complete after language switch starts
+                    AppLogger.LogDebug($"Domain semaphore for {host} already disposed, skipping release");
                 }
             }
         }

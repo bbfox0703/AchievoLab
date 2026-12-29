@@ -27,7 +27,6 @@ namespace MyOwnGames
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
                 _window = new MainWindow();
-                _window.Closed += OnWindowClosed;
                 AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
                 desktop.MainWindow = _window;
             }
@@ -40,15 +39,7 @@ namespace MyOwnGames
             if (_window != null)
             {
                 AppLogger.LogDebug("Process exiting");
-                _window.SaveAndDisposeAsync("process exit").GetAwaiter().GetResult();
-            }
-        }
-
-        private async void OnWindowClosed(object? sender, EventArgs e)
-        {
-            if (_window != null)
-            {
-                await _window.SaveAndDisposeAsync("window closed");
+                _window.OnProcessExit();
             }
         }
 

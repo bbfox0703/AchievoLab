@@ -74,6 +74,41 @@ public class RateLimiterConfigTests
         Assert.False(InvokeTryParseInt("", out _));
     }
 
+    private static RateLimiterOptions Read(string settings)
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes("{ \"RateLimiter\": {" + settings + "} }"));
+        return RateLimiterService.ReadOptions(
+            new ConfigurationBuilder().AddJsonStream(stream).Build().GetSection("RateLimiter"));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("\"many\"")]
+    public void UnusableCallLimits_KeepTheirDefaults(string value)
+    {
+        var options = Read($"\"MaxCallsPerMinute\": {value}, \"SteamMaxCallsPerMinute\": {value}, \"SteamJitterMinSeconds\": 7");
+
+        Assert.Equal(30, options.MaxCallsPerMinute);
+        Assert.Equal(12, options.SteamMaxCallsPerMinute);
+        Assert.Equal(7, options.SteamJitterMinSeconds);
+        using var limiter = new RateLimiterService(options); // throws for limits below 1
+    }
+
+    [Theory]
+    [InlineData("\"NaN\"")]
+    [InlineData("\"Infinity\"")]
+    [InlineData("1e300")]
+    public void UnusableDelays_KeepTheirDefaults(string value)
+    {
+        var options = Read($"\"JitterMinSeconds\": {value}, \"JitterMaxSeconds\": {value}, \"SteamJitterMinSeconds\": {value}, \"SteamJitterMaxSeconds\": {value}");
+
+        Assert.Equal(1.5, options.JitterMinSeconds);
+        Assert.Equal(3, options.JitterMaxSeconds);
+        Assert.Equal(5.5, options.SteamJitterMinSeconds);
+        Assert.Equal(8, options.SteamJitterMaxSeconds);
+    }
+
     [Fact]
     public void BindsSteamSpecificValues()
     {
@@ -98,5 +133,37 @@ public class RateLimiterConfigTests
         Assert.Equal(15, options.SteamMaxCallsPerMinute);
         Assert.Equal(6.5, options.SteamJitterMinSeconds);
         Assert.Equal(8, options.SteamJitterMaxSeconds);
+    }
+
+    /// <summary>
+    /// The template replaces a missing or broken appsettings.json. It once carried a section with
+    /// other key names, which left the user nothing that worked to edit.
+    /// </summary>
+    [Fact]
+    public void DefaultTemplateHasEveryRateLimiterSettingAtItsCodeDefault()
+    {
+        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(CommonUtilities.DefaultConfigurations.MyOwnGames));
+        var config = new ConfigurationBuilder().AddJsonStream(stream).Build();
+
+        var top = Assert.Single(config.GetChildren());
+        Assert.Equal("RateLimiter", top.Key);
+
+        var defaults = new RateLimiterOptions();
+        foreach (var property in typeof(RateLimiterOptions).GetProperties())
+        {
+            var text = top[property.Name];
+            Assert.NotNull(text);
+            Assert.Equal(
+                Convert.ToDouble(property.GetValue(defaults), CultureInfo.InvariantCulture),
+                double.Parse(text!, NumberStyles.Float, CultureInfo.InvariantCulture));
+        }
+    }
+
+    [Fact]
+    public void DefaultTemplateMatchesTheShippedFile()
+    {
+        var shipped = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "shipped-appsettings.json"));
+
+        Assert.Equal(CommonUtilities.DefaultConfigurations.MyOwnGames, shipped, ignoreLineEndingDifferences: true);
     }
 }

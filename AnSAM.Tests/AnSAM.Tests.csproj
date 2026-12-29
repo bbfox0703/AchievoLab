@@ -5,6 +5,7 @@
     <IsPackable>false</IsPackable>
     <Nullable>enable</Nullable>
     <NoWarn>xUnit1051</NoWarn>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
     <PublishReadyToRun>false</PublishReadyToRun>
@@ -12,28 +13,27 @@
   <ItemGroup>
     <Compile Include="../AnSAM/Services/GameCacheService.cs" Link="GameCacheService.cs" />
     <Compile Include="../AnSAM/Services/GameListService.cs" Link="GameListService.cs" />
-    <!-- GameLauncher.cs cannot be linked directly due to GameItem dependency -->
+    <!-- GameLauncher.cs cannot be linked directly due to GameItem dependency; its rules are in LaunchTargetResolver.cs -->
+    <Compile Include="../AnSAM/Services/AppIdLaunch.cs" Link="AppIdLaunch.cs" />
+    <Compile Include="../AnSAM/Services/CoverLoadPlan.cs" Link="CoverLoadPlan.cs" />
+    <Compile Include="../AnSAM/Services/GameListFilter.cs" Link="GameListFilter.cs" />
+    <Compile Include="../AnSAM/Services/LanguageSwitchQueue.cs" Link="LanguageSwitchQueue.cs" />
+    <Compile Include="../AnSAM/Services/LaunchTargetResolver.cs" Link="LaunchTargetResolver.cs" />
+    <Compile Include="../AnSAM/Services/LocalizedTitleLoader.cs" Link="LocalizedTitleLoader.cs" />
     <!-- SteamLanguageResolver moved to CommonUtilities -->
     <Compile Include="../AnSAM/SteamAppData.cs" Link="SteamAppData.cs" />
     <Compile Include="../AnSAM/Steam/ISteamClient.cs" Link="ISteamClient.cs" />
-    <Compile Include="../MyOwnGames/SteamApiService.cs" Link="SteamApiService.cs" />
-    <Compile Include="../MyOwnGames/Services/RateLimiterService.cs" Link="RateLimiterService.cs" />
-    <Compile Include="../MyOwnGames/SteamApiJsonContext.cs" Link="SteamApiJsonContext.cs" />
+    <Compile Include="../AnSAM/Steam/SteamClient.cs" Link="SteamClient.cs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.14" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.16" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-    <PackageReference Include="xunit.v3" Version="3.2.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="System.Threading.RateLimiting" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.EnvironmentVariables" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.14" />
   </ItemGroup>
   <ItemGroup>
     <!-- Matches the Windows-only annotation on the projects under test; without it every call

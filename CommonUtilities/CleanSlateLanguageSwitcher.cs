@@ -21,11 +21,16 @@ namespace CommonUtilities
         /// <param name="itemsControl">The ItemsControl to reset.</param>
         /// <param name="items">The collection of items.</param>
         /// <param name="newLanguage">The new language to switch to.</param>
+        /// <param name="allItems">
+        /// All items including those a filter currently hides, when <paramref name="items"/> is a filtered view.
+        /// They are reset too; otherwise hidden items would reappear with the previous language's cover.
+        /// </param>
         /// <returns>A task representing the asynchronous operation.</returns>
         public static async Task SwitchLanguageAsync<T>(
             ItemsControl itemsControl,
             IEnumerable<T> items,
-            string newLanguage) where T : IImageLoadableItem
+            string newLanguage,
+            IEnumerable<T>? allItems = null) where T : IImageLoadableItem
         {
             try
             {
@@ -42,9 +47,9 @@ namespace CommonUtilities
                 // STEP 1: Scroll to top (prevents crash when unbinding at bottom of list)
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    var scrollViewer = itemsControl.GetVisualDescendants()
-                        .OfType<ScrollViewer>()
-                        .FirstOrDefault();
+                    // Both apps put the ItemsControl inside the ScrollViewer, not the other way round
+                    var scrollViewer = itemsControl.FindAncestorOfType<ScrollViewer>()
+                        ?? itemsControl.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
 
                     if (scrollViewer != null)
                     {
@@ -65,12 +70,14 @@ namespace CommonUtilities
                 // STEP 3: Reset all items to clean state
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    foreach (var item in items)
+                    // Snapshot: resetting an item notifies the UI, which may change the collection
+                    var itemsToReset = (allItems ?? items).ToList();
+                    foreach (var item in itemsToReset)
                     {
                         item.IconUri = ImageLoadingHelper.GetNoIconPath();
                         item.ClearLoadingState();
                     }
-                    AppLogger.LogDebug($"Reset {items.Count()} items to no_icon");
+                    AppLogger.LogDebug($"Reset {itemsToReset.Count} items to no_icon");
                 });
                 await Task.Delay(100);
 

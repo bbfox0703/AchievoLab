@@ -16,7 +16,6 @@ namespace AnSAM
         {
             AvaloniaXamlLoader.Load(this);
             ApplicationInitializationHelper.InitializeLogging("AnSAM");
-            ApplicationInitializationHelper.EnsureConfigurationFile("AnSAM", DefaultConfigurations.AnSAM);
             ExceptionHandlingHelper.RegisterGlobalExceptionHandlers();
         }
 

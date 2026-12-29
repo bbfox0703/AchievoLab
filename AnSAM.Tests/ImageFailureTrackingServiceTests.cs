@@ -1,6 +1,8 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 using CommonUtilities;
 using Xunit;
@@ -8,51 +10,27 @@ using Xunit;
 public class ImageFailureTrackingServiceTests
 {
     [Fact]
-    public void MigratedRecordsRetainLastFailedTimestamp()
+    public void CleanupOldRecords_RemovesOnlyRecordsOlderThan30Days()
     {
-        var tracker = new ImageFailureTrackingService();
-        var xmlPath = tracker.GetXmlFilePath();
-        var dir = Path.GetDirectoryName(xmlPath)!;
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var tracker = new ImageFailureTrackingService(tempDir);
 
-        var oldFile = Path.Combine(dir, "steam_games_failed.xml");
+        try
+        {
+            tracker.RecordFailedDownload(1, "english", failedAt: DateTime.UtcNow.AddDays(-31));
+            tracker.RecordFailedDownload(2, "english", failedAt: DateTime.UtcNow.AddDays(-31));
+            tracker.RecordFailedDownload(2, "tchinese", failedAt: DateTime.UtcNow.AddDays(-29));
 
-        // Clean up before test
-        if (File.Exists(oldFile)) File.Delete(oldFile);
-        if (File.Exists(oldFile + ".migrated")) File.Delete(oldFile + ".migrated");
+            tracker.CleanupOldRecords();
 
-        var appId = Random.Shared.Next(700001, 800000);
-        var lastFailed = DateTime.Now.AddDays(-3);
-        var lastFailedStr = lastFailed.ToString("yyyy-MM-dd HH:mm:ss");
-
-        var oldDoc = new XDocument(new XElement("FailedDownloads",
-            new XElement("Game",
-                new XAttribute("AppId", appId),
-                new XAttribute("GameName", "TestGame"),
-                new XAttribute("LastFailed", lastFailedStr))));
-        oldDoc.Save(oldFile);
-
-        tracker.MigrateOldFailedRecords();
-
-        var newDoc = XDocument.Load(xmlPath);
-        var migrated = newDoc.Root?.Elements("Game")
-            .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
-            .Elements("Language")
-            .FirstOrDefault(l => l.Attribute("Code")?.Value == "english")?
-            .Attribute("LastFailed")?.Value;
-
-        // Storage format changed to UTC ISO 8601 ("yyyy-MM-ddTHH:mm:ssZ") for DST safety;
-        // compare semantic instants instead of raw strings.
-        Assert.NotNull(migrated);
-        Assert.True(DateTime.TryParse(migrated,
-            System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AssumeLocal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-            out var migratedUtc));
-        Assert.Equal(lastFailed.ToUniversalTime(), migratedUtc, TimeSpan.FromSeconds(1));
-
-        // Cleanup
-        tracker.RemoveFailedRecord(appId, "english");
-        if (File.Exists(oldFile)) File.Delete(oldFile);
-        if (File.Exists(oldFile + ".migrated")) File.Delete(oldFile + ".migrated");
+            var record = Assert.Single(tracker.GetFailedRecords());
+            Assert.Equal((2, "tchinese"), (record.AppId, record.Language));
+            Assert.Single(XDocument.Load(tracker.GetXmlFilePath()).Root!.Elements("Game"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
     }
 
     [Fact]
@@ -126,7 +104,7 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
                 .Elements("Language")
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "japanese");
-            languageElement?.SetAttributeValue("LastFailed", elevenMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss"));
+            languageElement?.SetAttributeValue("LastFailed", elevenMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
             doc.Save(tracker.GetXmlFilePath());
 
             Assert.False(tracker.ShouldSkipDownload(appId, "japanese")); // 11 分鐘前失敗，已超過 10 分鐘
@@ -142,7 +120,7 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
                 .Elements("Language")
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "japanese");
-            languageElement?.SetAttributeValue("LastFailed", twentyFiveMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss"));
+            languageElement?.SetAttributeValue("LastFailed", twentyFiveMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
             doc.Save(tracker.GetXmlFilePath());
 
             Assert.False(tracker.ShouldSkipDownload(appId, "japanese")); // 25 分鐘前失敗，已超過 20 分鐘
@@ -212,7 +190,7 @@ public class ImageFailureTrackingServiceTests
                     new XAttribute("GameName", "OldStyleGame"),
                     new XElement("Language",
                         new XAttribute("Code", "english"),
-                        new XAttribute("LastFailed", DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss"))))));
+                        new XAttribute("LastFailed", DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture))))));
             doc.Save(tracker.GetXmlFilePath());
 
             // Should default to 0 failure count, which means 5 minute backoff
@@ -228,6 +206,58 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "english")?
                 .Attribute("FailureCount");
             Assert.Equal(1, failureCount);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void BackOff_StopsGrowingAtTwoWeeks_EvenForHugeCounts()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var tracker = new ImageFailureTrackingService(tempDir);
+
+        try
+        {
+            void Write(int failureCount, double minutesAgo) => new XDocument(new XElement("ImageFailures",
+                new XElement("Game", new XAttribute("AppId", 1),
+                    new XElement("Language",
+                        new XAttribute("Code", "english"),
+                        new XAttribute("LastFailed", DateTime.UtcNow.AddMinutes(-minutesAgo).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)),
+                        new XAttribute("FailureCount", failureCount))))).Save(tracker.GetXmlFilePath());
+
+            // Without the cap, 5 * (1 << count) turns negative for 29, 31 and 61, and is 5 again for 32
+            foreach (int count in new[] { 12, 29, 31, 32, 61 })
+            {
+                Write(count, 20480 - 5);
+                Assert.True(tracker.ShouldSkipDownload(1));
+                Write(count, 20480 + 5);
+                Assert.False(tracker.ShouldSkipDownload(1));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task TwoTrackersOnOneFile_KeepEachOthersRecords()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+
+        try
+        {
+            // As with AnSAM and MyOwnGames running side by side
+            var trackers = new[] { new ImageFailureTrackingService(tempDir), new ImageFailureTrackingService(tempDir) };
+            await Task.WhenAll(trackers.Select((tracker, t) => Task.Run(() =>
+            {
+                for (int i = 0; i < 10; i++) tracker.RecordFailedDownload(100 * (t + 1) + i);
+            })));
+
+            Assert.Equal(20, trackers[0].GetFailedRecords().Count);
         }
         finally
         {

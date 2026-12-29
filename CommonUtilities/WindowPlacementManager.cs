@@ -327,24 +327,34 @@ namespace CommonUtilities
             SaveCurrentPlacement();
         }
 
+        /// <summary>
+        /// Only detaches. <see cref="OnClosing"/> has already saved, and by the time Closed fires
+        /// Avalonia has released the native window, so <c>Window.Position</c> reads 0,0 and
+        /// saving again would overwrite the good value.
+        /// </summary>
         private void OnClosed(object? sender, EventArgs e)
         {
-            SavePlacement();
+            Detach();
         }
 
         /// <summary>
-        /// Persists the current placement immediately and detaches. Idempotent and safe
-        /// to call from a <c>ProcessExit</c> / shutdown backstop in addition to the
-        /// window's <c>Closed</c> event — once placement has been saved this no-ops, so
-        /// there is no double-write.
+        /// Persists the current placement immediately and stops tracking. Meant for a window's own
+        /// <c>Closing</c> handler or a <c>ProcessExit</c> backstop, where it may repeat the save
+        /// <see cref="OnClosing"/> just made. Does nothing once the window has closed or this has
+        /// already been called.
         /// </summary>
         public void SavePlacement()
         {
             if (_closed)
                 return;
-            _closed = true;
 
             SaveCurrentPlacement();
+            Detach();
+        }
+
+        private void Detach()
+        {
+            _closed = true;
 
             _window.PropertyChanged -= OnWindowPropertyChanged;
             _window.PositionChanged -= OnPositionChanged;
@@ -359,28 +369,18 @@ namespace CommonUtilities
                 bool maximized = _window.WindowState == WindowState.Maximized ||
                     (_window.WindowState == WindowState.Minimized && _lastNonMinimizedState == WindowState.Maximized);
 
-                int x, y;
-                double w, h;
-                if (_window.WindowState == WindowState.Normal)
-                {
-                    // Live geometry is authoritative while Normal.
-                    x = _window.Position.X;
-                    y = _window.Position.Y;
-                    w = ResolveWidth();
-                    h = ResolveHeight();
-                }
-                else
-                {
-                    // Maximized/minimized/fullscreen: persist the tracked normal snapshot.
-                    var p = _normalPosition ?? _window.Position;
-                    x = p.X;
-                    y = p.Y;
-                    w = _normalWidth > 0 ? _normalWidth : ResolveWidth();
-                    h = _normalHeight > 0 ? _normalHeight : ResolveHeight();
-                }
+                // Without a native window Position silently reads 0,0, so there is no live
+                // geometry to offer.
+                (int X, int Y, double Width, double Height)? live = _window.TryGetPlatformHandle() is null
+                    ? null
+                    : (_window.Position.X, _window.Position.Y, ResolveWidth(), ResolveHeight());
+                (int X, int Y)? normalPosition = _normalPosition is { } p ? (p.X, p.Y) : null;
 
-                var record = new WindowPlacementRecord(x, y, w, h, maximized);
-                _settings.TrySetString(_settingsKey, record.Serialize());
+                var record = WindowPlacement.SelectForSave(
+                    live, _window.WindowState == WindowState.Normal,
+                    normalPosition, _normalWidth, _normalHeight, maximized);
+                if (record is { } placement)
+                    _settings.TrySetString(_settingsKey, placement.Serialize());
             }
             catch (Exception ex)
             {

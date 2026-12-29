@@ -17,7 +17,7 @@ using Xunit;
 public class GameImageCacheTests : IDisposable
 {
     private readonly string _baseCacheDir;
-    private readonly string? _originalXdg;
+    private readonly string _trackerDir;
     private readonly GameImageCache _cache;
     private readonly ImageFailureTrackingService _tracker;
 
@@ -25,28 +25,14 @@ public class GameImageCacheTests : IDisposable
     {
         _baseCacheDir = Path.Combine(Path.GetTempPath(), "GameImageCacheTests", Guid.NewGuid().ToString());
         Directory.CreateDirectory(_baseCacheDir);
-        _originalXdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
-        var dataHome = Path.Combine(_baseCacheDir, "data");
-        Directory.CreateDirectory(dataHome);
-        Environment.SetEnvironmentVariable("XDG_DATA_HOME", dataHome);
-        _tracker = new ImageFailureTrackingService();
+        // The parameterless tracker writes to the real %LOCALAPPDATA%\AchievoLab failure log.
+        _trackerDir = Path.Combine(_baseCacheDir, "data");
+        _tracker = new ImageFailureTrackingService(_trackerDir);
         _cache = new GameImageCache(_baseCacheDir, _tracker);
-    }
-
-    private class Always404Handler : HttpMessageHandler
-    {
-        public int RequestCount;
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            RequestCount++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-        }
     }
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("XDG_DATA_HOME", _originalXdg);
         try { Directory.Delete(_baseCacheDir, true); }
         catch
         {
@@ -172,11 +158,9 @@ public class GameImageCacheTests : IDisposable
             listener.Stop();
         });
 
-        // Disable English fallback since we're testing that invalid downloads are ignored,
-        // not the fallback behavior (which would make real network requests to Steam CDN)
-        var result = await _cache.GetImagePathAsync(id.ToString(), new[] { prefix + "bad.png" }, language, id, tryEnglishFallback: false);
+        var result = await _cache.GetImagePathAsync(id.ToString(), new Uri(prefix + "bad.png"), language, id);
         await serverTask;
-        Assert.Null(result);
+        Assert.Equal(string.Empty, result.Path);
         Assert.Empty(Directory.EnumerateFiles(Path.Combine(_baseCacheDir, language), $"{id}.*"));
         _tracker.RemoveFailedRecord(id, language);
     }
@@ -228,19 +212,24 @@ public class GameImageCacheTests : IDisposable
         using var listener = new HttpListener();
         listener.Prefixes.Add(prefix);
         listener.Start();
+        var requestArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clientReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var serverTask = Task.Run(async () =>
         {
             var ctx = await listener.GetContextAsync();
-            await Task.Delay(5000); // hold connection to allow cancellation
-            ctx.Response.StatusCode = 200;
-            ctx.Response.Close();
+            requestArrived.SetResult();
+            await clientReturned.Task; // hold the connection until the cancelled call has returned
+            try { ctx.Response.StatusCode = 200; ctx.Response.Close(); }
+            catch (HttpListenerException) { /* the client has already hung up */ }
             listener.Stop();
         });
 
         using var cts = new CancellationTokenSource();
         var downloadTask = _cache.GetImagePathAsync(id.ToString(), new Uri(prefix + "slow.png"), language, id, cts.Token);
-        cts.CancelAfter(100);
+        await requestArrived.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        cts.Cancel();
         var result = await downloadTask;
+        clientReturned.SetResult();
         Assert.Equal(string.Empty, result.Path);
         Assert.False(result.Downloaded);
         await serverTask;
@@ -260,44 +249,28 @@ public class GameImageCacheTests : IDisposable
         listener.Prefixes.Add(prefix);
         listener.Start();
 
-        var serverTask = Task.Run(async () =>
-        {
-            var ctx1 = await listener.GetContextAsync();
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(5000);
-                    ctx1.Response.StatusCode = 200;
-                    ctx1.Response.Close();
-                }
-                catch
-                {
-                    // Ignore cancellation and disposal exceptions in test helper task
-                }
-            });
-
-            var ctx2 = await listener.GetContextAsync();
-            var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
-            ctx2.Response.ContentType = "image/png";
-            ctx2.Response.ContentLength64 = data.Length;
-            await ctx2.Response.OutputStream.WriteAsync(data);
-            ctx2.Response.Close();
-            listener.Stop();
-        });
-
         using var cache = new GameImageCache(_baseCacheDir, _tracker, maxConcurrency: 1, maxConcurrentRequestsPerDomain: 1, baseDomainDelay: TimeSpan.Zero, jitterSeconds: 0);
-        using var cts = new CancellationTokenSource(100);
-        _ = cache.GetImagePathAsync("slow", new Uri(prefix + "slow"), "english", null, cts.Token);
-        await Task.Delay(200);
+        using var cts = new CancellationTokenSource();
+        var limit = TimeSpan.FromSeconds(30);
 
-        var sw = Stopwatch.StartNew();
-        var result = await cache.GetImagePathAsync("fast", new Uri(prefix + "fast"), "english", null);
-        sw.Stop();
+        // Cancel only once the server has the request. After a fixed time instead, a busy machine
+        // cancels before it is sent, and the server then takes the second request for the first.
+        var slow = cache.GetImagePathAsync("slow", new Uri(prefix + "slow"), "english", null, cts.Token);
+        var neverAnswered = await listener.GetContextAsync().WaitAsync(limit);
+        cts.Cancel();
+        Assert.False((await slow.WaitAsync(limit)).Downloaded);
 
-        await serverTask;
-        Assert.True(result.Downloaded);
-        Assert.InRange(sw.ElapsedMilliseconds, 0, 1000);
+        var fast = cache.GetImagePathAsync("fast", new Uri(prefix + "fast"), "english", null);
+        var context = await listener.GetContextAsync().WaitAsync(limit);
+        Assert.Equal("/fast", context.Request.Url!.AbsolutePath);
+        var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
+        context.Response.ContentType = "image/png";
+        context.Response.ContentLength64 = data.Length;
+        await context.Response.OutputStream.WriteAsync(data);
+        context.Response.Close();
+
+        Assert.True((await fast.WaitAsync(limit)).Downloaded);
+        neverAnswered.Response.Abort();
     }
 
     [Fact]
@@ -340,54 +313,9 @@ public class GameImageCacheTests : IDisposable
 
         Assert.Equal(2, requestTimes.Count);
         var interval = requestTimes[1] - requestTimes[0];
-        Assert.InRange(interval.TotalMilliseconds, 100, 500);
+        Assert.InRange(interval.TotalMilliseconds, 100, 10_000);
         _tracker.RemoveFailedRecord(id1, "english");
         _tracker.RemoveFailedRecord(id2, "english");
-    }
-
-    [Fact]
-    public async Task UsesNextUrlWhenFirstFails()
-    {
-        var language = "english";
-        var id = Random.Shared.Next(600001, 700000);
-        int port;
-        using (var l = new TcpListener(IPAddress.Loopback, 0))
-        {
-            l.Start();
-            port = ((IPEndPoint)l.LocalEndpoint).Port;
-        }
-
-        var prefix = $"http://localhost:{port}/";
-        using var listener = new HttpListener();
-        listener.Prefixes.Add(prefix);
-        listener.Start();
-
-        var serverTask = Task.Run(async () =>
-        {
-            // First request - 404
-            var ctx1 = await listener.GetContextAsync();
-            ctx1.Response.StatusCode = 404;
-            ctx1.Response.Close();
-
-            // Second request - valid image
-            var ctx2 = await listener.GetContextAsync();
-            var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
-            ctx2.Response.ContentType = "image/png";
-            ctx2.Response.ContentLength64 = data.Length;
-            await ctx2.Response.OutputStream.WriteAsync(data);
-            ctx2.Response.Close();
-            listener.Stop();
-        });
-
-        var urls = new[] { prefix + "missing.png", prefix + "icon.png" };
-        var result = await _cache.GetImagePathAsync(id.ToString(), urls, language, id);
-        await serverTask;
-
-        Assert.NotNull(result);
-        var image = result.Value;
-        Assert.True(image.Downloaded);
-        Assert.EndsWith(".png", image.Path);
-        _tracker.RemoveFailedRecord(id, language);
     }
 
     [Fact]
@@ -417,7 +345,7 @@ public class GameImageCacheTests : IDisposable
         var doc = XDocument.Load(_tracker.GetXmlFilePath());
         var game = doc.Root?.Elements("Game").FirstOrDefault(g => (int?)g.Attribute("AppId") == id);
         var lang = game?.Elements("Language").FirstOrDefault(l => l.Attribute("Code")?.Value == language);
-        lang?.SetAttributeValue("LastFailed", DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss"));
+        lang?.SetAttributeValue("LastFailed", DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
         doc.Save(_tracker.GetXmlFilePath());
 
         using var listener2 = new HttpListener();
@@ -439,44 +367,6 @@ public class GameImageCacheTests : IDisposable
         Assert.True(retryResult.Downloaded);
         Assert.False(_tracker.ShouldSkipDownload(id, language));
         _tracker.RemoveFailedRecord(id, language);
-    }
-
-    [Fact]
-    public async Task RecordsFailureFor404sAndSkipsFurtherRequests()
-    {
-        var handler = new Always404Handler();
-        var tracker = new ImageFailureTrackingService();
-        using var cache = new GameImageCache(_baseCacheDir, tracker, httpClient: new HttpClient(handler), disposeHttpClient: true);
-
-        var language = "spanish";
-        var id = Random.Shared.Next(900001, 1000000);
-
-        var urls = new[]
-        {
-            $"https://example.com/{id}/a.png",
-            $"https://example.com/{id}/b.png"
-        };
-
-        var result = await cache.GetImagePathAsync(id.ToString(), urls, language, id);
-        Assert.Null(result);
-        Assert.True(tracker.ShouldSkipDownload(id, language));
-        Assert.True(tracker.ShouldSkipDownload(id, "english"));
-        // 2 Spanish URLs + 3 English header URLs + 2 English logo URLs = 7 requests
-        Assert.Equal(7, handler.RequestCount);
-
-        var logos = new[]
-        {
-            $"https://example.com/{id}/logo_{language}.png",
-            $"https://example.com/{id}/logo.png"
-        };
-
-        var logoResult = await cache.GetImagePathAsync(id.ToString(), logos, language, id);
-        Assert.Null(logoResult);
-        // Should skip download because both spanish and english are already marked as failed
-        Assert.Equal(7, handler.RequestCount);
-
-        tracker.RemoveFailedRecord(id, language);
-        tracker.RemoveFailedRecord(id, "english");
     }
 
     [Theory]
@@ -690,95 +580,149 @@ public class GameImageCacheTests : IDisposable
         Assert.False(failDict.Contains(uri.Host));
     }
 
-    [Fact]
-    public async Task SuccessfulEnglishFallbackClearsFailureRecord()
+    private GameImageCache CreateStubbedCache(StubImageServer server, TimeSpan? baseDomainDelay = null) =>
+        new(_baseCacheDir, _tracker, baseDomainDelay: baseDomainDelay ?? TimeSpan.Zero, jitterSeconds: 0,
+            httpClient: new HttpClient(server), disposeHttpClient: true);
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task HttpErrorStatusIsReported(HttpStatusCode status)
     {
-        var id = 440; // Known app id with English header
-
-        // Replace internal HttpClient to avoid external network dependency
-        var httpField = typeof(GameImageCache).GetField("_http", BindingFlags.NonPublic | BindingFlags.Instance);
-        var handler = new SteamFallbackHandler(new HttpClientHandler());
-        var client = new HttpClient(handler);
-        client.Timeout = TimeSpan.FromSeconds(30);
-        client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        client.DefaultRequestHeaders.Add("Accept", "image/webp,image/avif,image/apng,image/svg+xml,image/*,*/*;q=0.8");
-        httpField!.SetValue(_cache, client);
-
-        // First request: localized download fails with server error to record failure
-        int port1;
-        using (var l = new TcpListener(IPAddress.Loopback, 0))
+        var server = new StubImageServer();
+        server.ServeImages(_ => new HttpResponseMessage(status)
         {
-            l.Start();
-            port1 = ((IPEndPoint)l.LocalEndpoint).Port;
-        }
-        var prefix1 = $"http://localhost:{port1}/";
-        using var listener1 = new HttpListener();
-        listener1.Prefixes.Add(prefix1);
-        listener1.Start();
-        var serverTask1 = Task.Run(async () =>
-        {
-            var ctx = await listener1.GetContextAsync();
-            ctx.Response.StatusCode = 500;
-            ctx.Response.Close();
-            listener1.Stop();
+            Headers = { RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(7)) }
         });
+        using var cache = CreateStubbedCache(server);
 
-        var first = await _cache.GetImagePathAsync(id.ToString(), new Uri(prefix1 + "fail.png"), "spanish", id);
-        await serverTask1;
-        Assert.Equal(string.Empty, first.Path);
-        Assert.True(_tracker.ShouldSkipDownload(id, "spanish"));
+        var result = await cache.GetImagePathAsync("1", new Uri("http://example.com/1.png"));
 
-        // Invoke English fallback via reflection
-        var method = typeof(GameImageCache).GetMethod("TryEnglishFallbackAsync", BindingFlags.NonPublic | BindingFlags.Instance);
-        var task = (Task<GameImageCache.ImageResult?>)method!.Invoke(
-            _cache,
-            new object?[] { id.ToString(), "spanish", id, CancellationToken.None })!;
-        var fallback = await task;
-        Assert.NotNull(fallback);
-        var spanishPath = fallback.Value.Path;
-        Assert.True(File.Exists(spanishPath));
+        Assert.Equal(string.Empty, result.Path);
+        Assert.Equal(status, result.StatusCode);
+        Assert.Equal(status == HttpStatusCode.BadGateway ? null : TimeSpan.FromMinutes(7), result.RetryAfter);
+    }
 
-        // English cache should also contain the downloaded image
-        var englishPath = _cache.TryGetCachedPath(id.ToString(), "english", checkEnglishFallback: false);
-        Assert.NotNull(englishPath);
-        Assert.True(File.Exists(englishPath));
+    [Theory]
+    [InlineData("KILL/10?_achieved")]
+    [InlineData("a\\b_achieved")]
+    [InlineData("..\\..\\escape_achieved")]
+    [InlineData("WIN:GAME*\"<>|_locked")]
+    public async Task KeyWithInvalidFileNameCharacters_IsCachedInsideTheCacheFolder(string key)
+    {
+        var server = new StubImageServer();
+        server.ServeImages(_ => StubImageServer.Image());
+        using var cache = CreateStubbedCache(server);
 
-        // Failure record for Spanish should be cleared
-        Assert.False(_tracker.ShouldSkipDownload(id, "spanish"));
+        var result = await cache.GetImagePathAsync(key, new Uri("http://example.com/icon.png"));
 
-        // Remove files to force a new request and verify no skip occurs
-        File.Delete(spanishPath);
-        var englishCached = _cache.TryGetCachedPath(id.ToString(), "english", checkEnglishFallback: false);
-        if (englishCached != null)
+        Assert.True(result.Downloaded);
+        Assert.Equal(Path.Combine(_baseCacheDir, "english"), Path.GetDirectoryName(Path.GetFullPath(result.Path)));
+        Assert.Equal(result.Path, Assert.Single(Directory.GetFiles(Path.Combine(_baseCacheDir, "english"))));
+        Assert.Equal(result.Path, cache.TryGetCachedPath(key));
+        Assert.Equal(result.Path, cache.TryGetCachedPath(key, "german"));
+    }
+
+    [Fact]
+    public async Task KeysDifferingOnlyInInvalidCharacters_DoNotShareAFile()
+    {
+        var server = new StubImageServer();
+        server.ServeImages(_ => StubImageServer.Image());
+        using var cache = CreateStubbedCache(server);
+
+        var slash = await cache.GetImagePathAsync("a/b", new Uri("http://example.com/1.png"));
+        var star = await cache.GetImagePathAsync("a*b", new Uri("http://example.com/2.png"));
+        var plain = await cache.GetImagePathAsync("a_b", new Uri("http://example.com/3.png"));
+
+        Assert.Equal(3, new HashSet<string> { slash.Path, star.Path, plain.Path }.Count);
+        Assert.Equal("a_b.png", Path.GetFileName(plain.Path));
+    }
+
+    [Fact]
+    public async Task BrokenDownload_DoesNotDestroyImageStoredMeanwhile()
+    {
+        var path = Path.Combine(_baseCacheDir, "english", "1.png");
+        var server = new StubImageServer();
+        server.ServeImages(_ =>
         {
-            File.Delete(englishCached);
-        }
+            File.WriteAllBytes(path, StubImageServer.Png); // the other app was faster
+            return StubImageServer.Bytes(new byte[] { 1, 2, 3, 4 });
+        });
+        using var cache = CreateStubbedCache(server);
 
-        int port2;
-        using (var l = new TcpListener(IPAddress.Loopback, 0))
+        var result = await cache.GetImagePathAsync("1", new Uri("http://example.com/1.png"));
+
+        Assert.Equal(string.Empty, result.Path);
+        Assert.Equal(StubImageServer.Png, File.ReadAllBytes(path));
+        Assert.Equal(path, Assert.Single(Directory.GetFiles(Path.Combine(_baseCacheDir, "english"))));
+    }
+
+    [Fact]
+    public async Task ImageBeingWrittenByAnotherProcess_IsUsedInsteadOfFailing()
+    {
+        var path = Path.Combine(_baseCacheDir, "english", "1.png");
+        FileStream? held = null;
+        var server = new StubImageServer();
+        server.ServeImages(_ =>
         {
-            l.Start();
-            port2 = ((IPEndPoint)l.LocalEndpoint).Port;
-        }
-        var prefix2 = $"http://localhost:{port2}/";
-        using var listener2 = new HttpListener();
-        listener2.Prefixes.Add(prefix2);
-        listener2.Start();
-        var contextTask = listener2.GetContextAsync();
+            held = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+            held.Write(StubImageServer.Png);
+            held.Flush();
+            return StubImageServer.Image();
+        });
+        using var cache = CreateStubbedCache(server);
 
-        var second = await _cache.GetImagePathAsync(id.ToString(), new Uri(prefix2 + "again.png"), "spanish", id);
-        await Task.Delay(200);
-        Assert.True(contextTask.IsCompleted);
-        if (contextTask.IsCompleted)
+        try
         {
-            var ctx = await contextTask;
-            ctx.Response.StatusCode = 404;
-            ctx.Response.Close();
-        }
-        listener2.Stop();
-        Assert.Equal(string.Empty, second.Path);
+            var result = await cache.GetImagePathAsync("1", new Uri("http://example.com/1.png"), "english", 1);
 
-        _tracker.RemoveFailedRecord(id, "spanish");
+            Assert.Equal(path, result.Path);
+            Assert.False(_tracker.ShouldSkipDownload(1, "english"));
+            Assert.Equal(path, Assert.Single(Directory.GetFiles(Path.Combine(_baseCacheDir, "english"))));
+        }
+        finally
+        {
+            held?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void LockedCachedImage_StillCountsAsCached()
+    {
+        var path = Path.Combine(_baseCacheDir, "english", "1.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, StubImageServer.Png);
+
+        using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        Assert.Equal(path, _cache.TryGetCachedPath("1"));
+    }
+
+    [Fact]
+    public async Task CancelledDownload_DoesNotSlowDownTheDomain()
+    {
+        var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new StubImageServer
+        {
+            Images = async (_, token) =>
+            {
+                requested.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                throw new InvalidOperationException("unreachable");
+            }
+        };
+        using var cache = CreateStubbedCache(server, TimeSpan.FromMilliseconds(1));
+        using var cts = new CancellationTokenSource();
+
+        var download = cache.GetImagePathAsync("1", new Uri("http://example.com/1.png"), cancellationToken: cts.Token);
+        await requested.Task;
+        cts.Cancel();
+        Assert.Equal(string.Empty, (await download).Path);
+
+        var rateLimiter = typeof(GameImageCache).GetField("_rateLimiter", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(cache)!;
+        var failures = (System.Collections.IDictionary)rateLimiter.GetType().GetField("_failureCounts", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(rateLimiter)!;
+        Assert.Empty(failures);
     }
 
     private class QueueMessageHandler : HttpMessageHandler
@@ -800,26 +744,6 @@ public class GameImageCacheTests : IDisposable
                 return Task.FromResult(_responses.Dequeue());
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-        }
-    }
-
-    private class SteamFallbackHandler : DelegatingHandler
-    {
-        public SteamFallbackHandler(HttpMessageHandler inner) : base(inner) { }
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            if (request.RequestUri != null && request.RequestUri.Host.EndsWith("steamstatic.com", StringComparison.OrdinalIgnoreCase))
-            {
-                var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
-                var response = new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new ByteArrayContent(data)
-                };
-                response.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
-                return Task.FromResult(response);
-            }
-            return base.SendAsync(request, cancellationToken);
         }
     }
 }

@@ -13,13 +13,14 @@ namespace CommonUtilities
         /// Source-generated (<c>[GeneratedRegex]</c>) — AOT-safe; <c>RegexOptions.Compiled</c>
         /// is a no-op under Native AOT, the source generator already emits a compiled matcher.
         /// </summary>
-        [GeneratedRegex("^[0-9A-Fa-f]{32}$")]
+        [GeneratedRegex(@"^[0-9A-Fa-f]{32}\z")]
         private static partial Regex ApiKeyRegex();
 
         /// <summary>
         /// Regular expression pattern for validating Steam ID 64 format (starts with 7656119 followed by 10 digits).
+        /// <c>[0-9]</c> rather than <c>\d</c>, which also matches the full-width digits an IME can produce.
         /// </summary>
-        [GeneratedRegex(@"^7656119\d{10}$")]
+        [GeneratedRegex(@"^7656119[0-9]{10}\z")]
         private static partial Regex SteamId64Regex();
 
         /// <summary>

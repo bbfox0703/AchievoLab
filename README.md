@@ -1,7 +1,7 @@
 <img src="./docs/res/AchievoLabP.png" alt="AchievoLab" width="250"/>  
   
 # AchievoLab
-A 64-bit Steam achievement management GUI built with WinUI 3 and .NET 10, compatible with Windows 10 (1904) and Windows 11.
+A 64-bit Steam achievement management GUI built with Avalonia 12 and .NET 10. Runs on Windows 10 version 2004 (build 19041) or later and on Windows 11.
 
 ## Features
 - Directly wraps the Steamworks API via `steamclient64.dll` to query ownership and metadata of installed apps.
@@ -14,35 +14,30 @@ A 64-bit Steam achievement management GUI built with WinUI 3 and .NET 10, compat
 - Automatic dark/light mode support following Windows system theme and accent color.
 - CDN load balancing with real-time statistics display for optimized image downloads.
 - Image failure tracking with exponential backoff to avoid repeated failed requests.
-- Scheduled achievement unlocks with intelligent batching (RunGame).
-- Real-time icon updates when achievements are unlocked (via timer or manual toggle).
-- Anti-idle mouse movement to prevent Steam from marking you as away (RunGame).
+- Achievement and statistics changes are staged first. **Store** writes them after a confirmation that lists every change (RunGame).
+- Scheduled achievement unlocks, accurate to 0.1 second and retried if Steam does not respond (RunGame).
+- Protection against unlocking an "unlock all achievements" achievement before all the others (RunGame).
+- Optional small mouse movements while the RunGame window is in the foreground, meant to keep you from being marked as idle during long timers.
 
 ## Technical Notes
-- Built with .NET 10 and the Windows App SDK (WinUI 3).
-- Uses Serilog for structured logging, configurable via `appsettings.json`.
+- Built with .NET 10 and Avalonia 12, published as self-contained Native AOT executables (x64 only).
+- Writes a log per application and day to `%LocalAppData%\AchievoLab\logs`, and keeps the last 7 per application.
 - Interfaces with Steamworks by loading `steamclient64.dll` directly.
 - Caches global game data and cover images on disk for faster subsequent launches.
 - Cross-process file locking ensures safe concurrent access to shared data files.
 - Consists of three executables: the main UI, a per-game achievement manager, and a Steam Web API fetcher.
 
 ## Prerequisites
-These apps use framework-dependent deployments. Ensure the target machine has the following runtimes installed:
+- 64-bit Windows and the Steam client, running and logged in (AnSAM and RunGame).
+- No runtime has to be installed: the released files contain everything they need.
 
-- [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
-- [Windows App SDK 1.7 Runtime](https://learn.microsoft.com/windows/apps/windows-app-sdk/)
-
-You can install them via [winget](https://learn.microsoft.com/windows/package-manager/winget/):
-
-```powershell
-winget install Microsoft.DotNet.DesktopRuntime.10 Microsoft.WindowsAppSDK.1.7
-```
+Download the zip from the [Releases](https://github.com/bbfox0703/AchievoLab/releases) page and extract it. Keep the three folders next to each other, because AnSAM and MyOwnGames start RunGame from the folder beside them.
 
 ## Program List
-1. **./AnASM/AnASM.exe**  
+1. **./AnSAM/AnSAM.exe**  
    The main GUI interface.
 2. **./RunGame/RunGame.exe**  
-   Invoked by *AnASM.exe* when a game cover is double-clicked. Used to manage achievements for the selected game.
+   Started by AnSAM or MyOwnGames when a game is double-clicked. Used to manage achievements for the selected game.
 3. **./MyOwnGames/MyOwnGames.exe**
    Retrieves your owned game data from the Steam Web API.
    Note: This process may take some time. The Steam API may temporarily block your key if requests are made too frequently.
@@ -64,7 +59,7 @@ Unlike AnSAM, MyOwnGames get localized game title data via Steam API. Data share
 To get localized game title data:
 1. Obtain a Steam API key from [Steam Developer](https://steamcommunity.com/dev/apikey).
    Your API key is sensitive and tied to your Steam account. **Do not share it with anyone.**
-2. Obtain your **SteamID64**. This tool saves your game list data, which will then be used by the main program (*AnASM*).
+2. Obtain your **SteamID64**. This tool saves your game list data, which will then be used by the main program (*AnSAM*).
 
 ## How to Find Your SteamID64
 1. Log in to Steam via the client or web browser.  
@@ -76,22 +71,22 @@ To get localized game title data:
 
 ### Tuning Steam API throttling
 
-`MyOwnGames` throttles its Steam Web API requests to avoid hitting rate limits. You can adjust these limits in `MyOwnGames/appsettings.json`:
+`MyOwnGames` throttles its Steam requests to avoid hitting rate limits. You can adjust this in `appsettings.json` next to `MyOwnGames.exe`:
 
 ```json
 {
   "RateLimiter": {
-    "MaxCallsPerMinute": 30,
-    "JitterMinSeconds": 1.5,
-    "JitterMaxSeconds": 3.0,
     "SteamMaxCallsPerMinute": 12,
     "SteamJitterMinSeconds": 5.5,
-    "SteamJitterMaxSeconds": 7.5
+    "SteamJitterMaxSeconds": 8.0
   }
 }
 ```
 
-The `SteamMaxCallsPerMinute` and `SteamJitter*` values let you tune Steam-specific throttling separately from the general settings.
+- `SteamMaxCallsPerMinute`: Maximum number of requests per minute.
+- `SteamJitterMinSeconds` / `SteamJitterMaxSeconds`: Random delay between two requests. A minimum below 5.0 is raised to 5.0.
+
+Unusable values fall back to the defaults. The other settings in the file currently have no effect. AnSAM and RunGame have no such file.
 
 ## Backup and Migration
 
@@ -101,16 +96,20 @@ All cache data is stored in `%LocalAppData%\AchievoLab\`. To backup or transfer 
 
 ```
 %LocalAppData%\AchievoLab\
+  settings.json                # Theme, window positions and other choices
   cache\
-    steam_games.xml           # Game list and metadata
+    games.xml                  # Global game list
+    usergames.xml              # Games you own, as found by AnSAM
+    steam_games.xml            # Your games and localized titles from MyOwnGames
     games_image_failed_log.xml # Failed download tracking
   ImageCache\
-    english\                  # Cover images by language
+    english\                   # Cover images by language
     tchinese\
     japanese\
     ...
   Achievement_IconCache\
-    <AppId>\                  # Achievement icons per game
+    <AppId>\                   # Achievement icons per game
+  logs\                        # Log files, can be deleted
 ```
 
 ### How to Migrate
@@ -123,60 +122,12 @@ You can open `%LocalAppData%` by pressing `Win+R` and typing `%LocalAppData%`.
 
 Note: The `games_image_failed_log.xml` file can be deleted if you want to retry all previously failed image downloads on the new PC.
 
-## Configuration
+## Development
 
-Each application has an `appsettings.json` file for tuning behavior. Below are key settings:
-
-### Image Caching (AnSAM, MyOwnGames)
-
-```json
-{
-  "ImageCaching": {
-    "MaxConcurrentPerDomain": 4,
-    "CdnBlockDurationMinutes": 5,
-    "FailureTrackingDaysEnglish": 15,
-    "FailureTrackingDaysOtherLanguages": 7
-  }
-}
-```
-
-- `MaxConcurrentPerDomain`: Maximum concurrent requests per CDN domain.
-- `CdnBlockDurationMinutes`: How long to avoid a CDN after rate limit errors.
-- `FailureTrackingDaysEnglish/OtherLanguages`: Days before retrying failed image downloads.
-
-### File Locking (AnSAM, MyOwnGames)
-
-```json
-{
-  "FileLocking": {
-    "ReadTimeoutSeconds": 5,
-    "WriteTimeoutSeconds": 30
-  }
-}
-```
-
-### RunGame Settings
-
-```json
-{
-  "AchievementTimer": {
-    "CheckIntervalSeconds": 1,
-    "StoreStatsDelaySeconds": 12
-  },
-  "MouseMovement": {
-    "MovementIntervalSeconds": 30,
-    "MoveDistancePixels": 5,
-    "StepDelayMs": 15
-  },
-  "Steam": {
-    "CallbackPumpIntervalMs": 100
-  }
-}
-```
-
-- `AchievementTimer`: Controls scheduled achievement unlock timing and batching.
-- `MouseMovement`: Anti-idle cursor movement settings.
-- `Steam.CallbackPumpIntervalMs`: Interval for polling Steam callbacks.
+- [CLAUDE.md](CLAUDE.md): build, test and publish commands
+- [docs/architecture.md](docs/architecture.md): how the three programs work
+- [docs/development-guide.md](docs/development-guide.md): rules and common tasks
+- [TODO.md](TODO.md): open work
 
 ## License
 This project is licensed under the [MIT License](LICENSE).

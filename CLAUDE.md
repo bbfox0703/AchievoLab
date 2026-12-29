@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > 詳細規範請參考 [docs/](docs/) 目錄下的文件：
 > - [docs/architecture.md](docs/architecture.md) — 系統架構、Steamworks 整合、Cache 設計、語言支援
-> - [docs/development-guide.md](docs/development-guide.md) — 實作規範、開發場景、Debugging Tips
+> - [docs/development-guide.md](docs/development-guide.md) — 實作規範、測試寫法、套件升級注意事項、Debugging Tips
+> - [TODO.md](TODO.md) — 唯一的待辦清單。新的待辦只加在這裡；整理時從檔案內記錄的 commit 之後看起，不必重掃整個 repo
 
 ## Project Overview
 
@@ -38,12 +39,16 @@ dotnet build MyOwnGames/MyOwnGames.csproj -c Debug
 ```
 
 ### Running Tests
-The test projects use xunit.v3 on Microsoft.Testing.Platform (MTP). On the .NET 10 SDK `dotnet test` fails ("Testing with VSTest target is no longer supported"), so run each test project as an app:
+The test projects use xunit.v3 on Microsoft.Testing.Platform (MTP), which `global.json` selects for `dotnet test`. Run it from the repo root, where `global.json` is found:
 ```powershell
-dotnet run --project AnSAM.Tests/AnSAM.Tests.csproj
-dotnet run --project CommonUtilities.Tests/CommonUtilities.Tests.csproj
-dotnet run --project MyOwnGames.Tests/MyOwnGames.Tests.csproj
-dotnet run --project RunGame.Tests/RunGame.Tests.csproj
+# All four test projects
+dotnet test --solution AnSAM.sln
+
+# One project
+dotnet test --project RunGame.Tests/RunGame.Tests.csproj
+
+# One class (run the built test app directly)
+.\RunGame.Tests\bin\Debug\net10.0\RunGame.Tests.exe -class RunGame.Tests.StorePlanTests
 ```
 Test projects reference only `CommonUtilities`; they link individual AnSAM / MyOwnGames / RunGame source files with `<Compile Include="../RunGame/..." Link="..." />`. When a test needs an app source file that isn't linked yet, add a matching `<Compile Include>` line to the test .csproj.
 

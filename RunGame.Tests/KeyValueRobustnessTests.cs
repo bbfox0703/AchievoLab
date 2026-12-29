@@ -136,6 +136,50 @@ namespace RunGame.Tests
             Assert.Equal("Portal", kv.Children[0].Value);
         }
 
+        [Fact]
+        public void ReadAsBinary_ReadsEveryTypeInsideNestedSections()
+        {
+            using var ms = new MemoryStream();
+            void Node(byte type, string name, byte[] value)
+            {
+                ms.WriteByte(type);
+                WriteCString(ms, name);
+                ms.Write(value);
+            }
+
+            Node(0x00, "outer", []);
+            Node(0x00, "inner", []);
+            Node(0x02, "int", System.BitConverter.GetBytes(-5));
+            Node(0x03, "float", System.BitConverter.GetBytes(1.5f));
+            Node(0x04, "pointer", System.BitConverter.GetBytes(6u));
+            Node(0x05, "wide", System.Text.Encoding.Unicode.GetBytes("成就\0"));
+            Node(0x06, "color", System.BitConverter.GetBytes(7u));
+            Node(0x07, "ulong", System.BitConverter.GetBytes(ulong.MaxValue));
+            ms.WriteByte(0x08);
+            Node(0x01, "after", System.Text.Encoding.UTF8.GetBytes("done\0"));
+            ms.WriteByte(0x08);
+            ms.WriteByte(0x08);
+            ms.Position = 0;
+
+            var root = new KeyValue();
+            Assert.True(root.ReadAsBinary(ms));
+
+            var inner = root["OUTER"]["inner"];
+            Assert.Equal(-5, inner["int"].Value);
+            Assert.Equal(1.5f, inner["float"].Value);
+            Assert.Equal(6u, inner["pointer"].Value);
+            Assert.Equal("成就", inner["wide"].Value);
+            Assert.Equal(7u, inner["color"].Value);
+            Assert.Equal(ulong.MaxValue, inner["ulong"].Value);
+            Assert.Equal("done", root["outer"]["after"].Value);
+        }
+
+        [Theory]
+        [InlineData(new byte[] { 0x09, (byte)'x', 0, 0x08 })] // Unknown type
+        [InlineData(new byte[] { 0x00, (byte)'x', 0, 0x02, (byte)'y', 0, 1, 2 })] // Number cut short in a section
+        public void ReadAsBinary_UnreadableContent_ReturnsFalse(byte[] data) =>
+            Assert.False(new KeyValue().ReadAsBinary(new MemoryStream(data)));
+
         private static void WriteCString(Stream stream, string value)
         {
             foreach (var b in System.Text.Encoding.UTF8.GetBytes(value))

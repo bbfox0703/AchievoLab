@@ -3,6 +3,8 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +14,8 @@ using AnSAM.Steam;
 using CommonUtilities;
 using Xunit;
 
+// GameListService holds the parsed list in a static property, so its users must not run in parallel.
+[Collection(nameof(GameListService))]
 public class GameCacheServiceTests
 {
     private sealed class StubSteamClient : ISteamClient
@@ -302,7 +306,7 @@ public class GameCacheServiceTests
 
             // Add App ID 2 (owned)
             var added = GameCacheService.TryAddUserGame(baseDir, steam, 2);
-            Assert.True(added);
+            Assert.Equal(AddUserGameResult.Saved, added);
 
             // Verify it was written to usergames.xml
             var userGamesPath = Path.Combine(baseDir, "cache", "usergames.xml");
@@ -323,7 +327,7 @@ public class GameCacheServiceTests
     }
 
     [Fact]
-    public void TryAddUserGameReturnsFalseWhenNotOwned()
+    public void TryAddUserGameReturnsNotOwnedWhenNotOwned()
     {
         var baseDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
         try
@@ -332,7 +336,7 @@ public class GameCacheServiceTests
 
             // Try to add App ID 999 (not owned)
             var added = GameCacheService.TryAddUserGame(baseDir, steam, 999);
-            Assert.False(added);
+            Assert.Equal(AddUserGameResult.NotOwned, added);
 
             // Verify usergames.xml was not created
             var userGamesPath = Path.Combine(baseDir, "cache", "usergames.xml");
@@ -365,7 +369,7 @@ public class GameCacheServiceTests
 
             // Add App ID 2 again (should be idempotent)
             var added = GameCacheService.TryAddUserGame(baseDir, steam, 2);
-            Assert.True(added);
+            Assert.Equal(AddUserGameResult.Saved, added);
 
             // Verify no duplicates
             var doc = XDocument.Load(userGamesPath);
@@ -383,7 +387,7 @@ public class GameCacheServiceTests
     }
 
     [Fact]
-    public void TryAddUserGameReturnsFalseWhenSteamNotInitialized()
+    public void TryAddUserGameReturnsNotOwnedWhenSteamNotInitialized()
     {
         var baseDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
         try
@@ -391,7 +395,7 @@ public class GameCacheServiceTests
             var steam = new UninitializedSteamClient();
 
             var added = GameCacheService.TryAddUserGame(baseDir, steam, 2);
-            Assert.False(added);
+            Assert.Equal(AddUserGameResult.NotOwned, added);
         }
         finally
         {
@@ -400,6 +404,167 @@ public class GameCacheServiceTests
             {
                 // Ignore cleanup failures in test teardown
             }
+        }
+    }
+
+    [Fact]
+    public async Task RefreshUsesOtherSourcesWhenGameListIsNotXml()
+    {
+        var baseDir = CreateBaseDir("<games><game id=\"2\" /></games>");
+        try
+        {
+            using var http = new HttpClient(new HtmlHandler());
+
+            var apps = await GameCacheService.RefreshAsync(baseDir, new StubSteamClient(), http);
+
+            Assert.Equal(2, Assert.Single(apps).AppId);
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RefreshKeepsGameAddedDuringOwnershipScan()
+    {
+        var baseDir = CreateBaseDir("<games><game id=\"1\" /></games>");
+        try
+        {
+            // "Launch by App ID" adds 999, which no source lists, while the scan is running
+            var steam = new CallbackSteamClient(ownedId: 2, onFirstQuery: () =>
+                Assert.Equal(AddUserGameResult.Saved,
+                    GameCacheService.TryAddUserGame(baseDir, new CallbackSteamClient(ownedId: 999), 999)));
+            using var http = new HttpClient(new StubHandler()); // Returns App IDs 1, 2
+
+            await GameCacheService.RefreshAsync(baseDir, steam, http);
+
+            // 1 was scanned and is not owned, so it is still dropped
+            Assert.Equal(new[] { 2, 999 }, ReadUserGameIds(baseDir));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task RefreshDoesNotSavePartialListWhenSteamClientCloses()
+    {
+        var baseDir = CreateBaseDir("<games><game id=\"1\" /><game id=\"2\" /><game id=\"3\" /></games>");
+        try
+        {
+            // Owns everything, but is disposed after the first answer
+            var steam = new ClosingSteamClient();
+            using var http = new HttpClient(new StubHandler());
+
+            await GameCacheService.RefreshAsync(baseDir, steam, http);
+
+            Assert.Equal(1, steam.Queries);
+            Assert.Equal(new[] { 1, 2, 3 }, ReadUserGameIds(baseDir));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+        }
+    }
+
+    [Fact]
+    public void TryAddUserGameLeavesUnreadableFileAlone()
+    {
+        const string userGamesXml = "<games><game id=\"1\" /></games>";
+        var baseDir = CreateBaseDir(userGamesXml);
+        try
+        {
+            // Unreadable but replaceable, like a file another program locks only for a moment
+            var file = new FileInfo(UserGamesPath(baseDir));
+            var denyRead = new FileSystemAccessRule(
+                WindowsIdentity.GetCurrent().User!, FileSystemRights.ReadData, AccessControlType.Deny);
+            var security = file.GetAccessControl();
+            security.AddAccessRule(denyRead);
+            file.SetAccessControl(security);
+
+            Assert.Equal(AddUserGameResult.OwnedButNotSaved,
+                GameCacheService.TryAddUserGame(baseDir, new StubSteamClient(), 2));
+
+            security.RemoveAccessRule(denyRead);
+            file.SetAccessControl(security);
+            Assert.Equal(userGamesXml, File.ReadAllText(UserGamesPath(baseDir)));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+        }
+    }
+
+    [Fact]
+    public void TryAddUserGameRecreatesCorruptFile()
+    {
+        var baseDir = CreateBaseDir("<games><game id=");
+        try
+        {
+            Assert.Equal(AddUserGameResult.Saved,
+                GameCacheService.TryAddUserGame(baseDir, new StubSteamClient(), 2));
+
+            Assert.Equal(new[] { 2 }, ReadUserGameIds(baseDir));
+            Assert.Equal(new[] { "usergames.xml" },
+                Directory.GetFiles(Path.Combine(baseDir, "cache")).Select(Path.GetFileName));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, true);
+        }
+    }
+
+    private static string UserGamesPath(string baseDir) => Path.Combine(baseDir, "cache", "usergames.xml");
+
+    private static string CreateBaseDir(string userGamesXml)
+    {
+        var baseDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        Directory.CreateDirectory(Path.Combine(baseDir, "cache"));
+        File.WriteAllText(UserGamesPath(baseDir), userGamesXml);
+        return baseDir;
+    }
+
+    private static int[] ReadUserGameIds(string baseDir) =>
+        XDocument.Load(UserGamesPath(baseDir)).Root!.Elements("game").Select(g => (int)g.Attribute("id")!).ToArray();
+
+    private sealed class HtmlHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<!DOCTYPE html><html><body>Sign in to the network</body></html>", Encoding.UTF8, "text/html")
+            });
+    }
+
+    private sealed class CallbackSteamClient(int ownedId, Action? onFirstQuery = null) : ISteamClient
+    {
+        private Action? _onFirstQuery = onFirstQuery;
+
+        public bool Initialized => true;
+        public string? GetAppData(uint appId, string key) => null;
+
+        public bool IsSubscribedApp(uint appId)
+        {
+            var callback = _onFirstQuery;
+            _onFirstQuery = null;
+            callback?.Invoke();
+            return appId == ownedId;
+        }
+    }
+
+    // Behaves like SteamClient when the window closes during the scan.
+    private sealed class ClosingSteamClient : ISteamClient
+    {
+        public int Queries { get; private set; }
+        public bool Initialized => Queries == 0;
+        public string? GetAppData(uint appId, string key) => null;
+
+        public bool IsSubscribedApp(uint appId)
+        {
+            Queries++;
+            return true;
         }
     }
 
