@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Globalization;
 
 namespace RunGame.Models
 {
@@ -52,7 +53,44 @@ namespace RunGame.Models
         /// Gets or sets the current value of this statistic as an object.
         /// Use derived classes (IntStatInfo, FloatStatInfo) for type-safe access.
         /// </summary>
+        /// <remarks>
+        /// The text box binds here. Text that is not a number throws, which makes the box show an
+        /// error, and leaves the last readable value in place - often just the first digits of what
+        /// was there. <see cref="HasInvalidInput"/> tells that this value is not what the box shows.
+        /// </remarks>
         public abstract object Value { get; set; }
+
+        private bool _hasInvalidInput;
+
+        /// <summary>
+        /// Gets a value indicating whether the last input was not a valid number, so the current
+        /// value must not be stored.
+        /// </summary>
+        public bool HasInvalidInput
+        {
+            get => _hasInvalidInput;
+            private set
+            {
+                if (_hasInvalidInput != value)
+                {
+                    _hasInvalidInput = value;
+                    OnPropertyChanged(nameof(HasInvalidInput));
+                }
+            }
+        }
+
+        /// <summary>
+        /// Records whether the input could be read, and reports unreadable input to the binding.
+        /// </summary>
+        /// <exception cref="FormatException">The input is not a valid number.</exception>
+        protected void AcceptInput(bool valid)
+        {
+            HasInvalidInput = !valid;
+            if (!valid)
+            {
+                throw new FormatException("Not a valid number.");
+            }
+        }
 
         /// <summary>
         /// Gets the original value as a display string for the UI.
@@ -148,7 +186,13 @@ namespace RunGame.Models
         public override object Value
         {
             get => IntValue;
-            set => IntValue = Convert.ToInt32(value);
+            set
+            {
+                AcceptInput(int.TryParse(
+                    Convert.ToString(value, CultureInfo.CurrentCulture),
+                    NumberStyles.Integer, CultureInfo.CurrentCulture, out int parsed));
+                IntValue = parsed;
+            }
         }
 
         /// <summary>
@@ -221,7 +265,15 @@ namespace RunGame.Models
         public override object Value
         {
             get => FloatValue;
-            set => FloatValue = Convert.ToSingle(value);
+            set
+            {
+                // No thousands separators: "1,5" would silently become 15 where the comma is one.
+                // Overflow parses as infinity, which no statistic can hold.
+                AcceptInput(float.TryParse(
+                    Convert.ToString(value, CultureInfo.CurrentCulture),
+                    NumberStyles.Float, CultureInfo.CurrentCulture, out float parsed) && float.IsFinite(parsed));
+                FloatValue = parsed;
+            }
         }
 
         /// <summary>
