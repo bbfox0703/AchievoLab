@@ -26,44 +26,9 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Run unit tests
-        shell: pwsh
-        run: |
-          # The test projects are xUnit v3 / Microsoft.Testing.Platform apps
-          # (OutputType=Exe). On the .NET 10 SDK, `dotnet test` no longer drives
-          # them reliably, so we build each one and run its test executable
-          # directly. A non-zero exit code from any project fails the job and
-          # blocks the release.
-          $projects = @(
-            'CommonUtilities.Tests',
-            'AnSAM.Tests',
-            'MyOwnGames.Tests',
-            'RunGame.Tests'
-          )
-          $failed = $false
-          foreach ($proj in $projects) {
-            Write-Host "::group::$proj"
-            dotnet build "$proj/$proj.csproj" -c Debug --nologo
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "*** Build failed: $proj ***" -ForegroundColor Red
-              $failed = $true
-              Write-Host "::endgroup::"
-              continue
-            }
-            $exe = Join-Path $proj "bin/Debug/net10.0/$proj.exe"
-            if (-not (Test-Path $exe)) {
-              Write-Host "*** Test executable not found: $exe ***" -ForegroundColor Red
-              $failed = $true
-              Write-Host "::endgroup::"
-              continue
-            }
-            & $exe
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "*** Tests failed: $proj (exit $LASTEXITCODE) ***" -ForegroundColor Red
-              $failed = $true
-            }
-            Write-Host "::endgroup::"
-          }
-          if ($failed) { exit 1 }
+        # global.json selects Microsoft.Testing.Platform, which xUnit v3 needs here. Any failed
+        # test makes this step fail and blocks the release.
+        run: dotnet test --solution AnSAM.sln -c Debug
 
       - name: Publish (Native AOT, win-x64)
         shell: pwsh
