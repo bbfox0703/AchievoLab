@@ -594,7 +594,11 @@ namespace RunGame.Services
         /// </summary>
         /// <returns>False if the state could not be read.</returns>
         public bool TryGetAchievementState(string id, out bool achieved) =>
-            _steamClient.GetAchievementAndUnlockTime(id, out achieved, out _);
+            TryGetAchievementState(id, out achieved, out _);
+
+        /// <inheritdoc cref="TryGetAchievementState(string, out bool)"/>
+        public bool TryGetAchievementState(string id, out bool achieved, out uint unlockTime) =>
+            _steamClient.GetAchievementAndUnlockTime(id, out achieved, out unlockTime);
 
         /// <summary>
         /// Checks that Steam still holds the value a statistic was loaded with.

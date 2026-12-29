@@ -49,7 +49,7 @@ namespace RunGame.Services
         /// <param name="Name">Id of the achievement or statistic.</param>
         /// <param name="Undo">Puts the previous value back; false if Steam refuses.</param>
         /// <param name="IsGone">Whether Steam no longer holds the abandoned value.</param>
-        private readonly record struct PendingUndo(string Name, Func<bool> Undo, Func<bool> IsGone);
+        private readonly record struct PendingUndo(string Name, Func<bool> Undo, Func<bool?> IsGone);
 
         public StatsBatchWriter(GameStatsService gameStatsService)
         {
@@ -138,10 +138,12 @@ namespace RunGame.Services
                             continue;
                         }
 
+                        // Tells this pending unlock apart from a real one the game makes later.
+                        uint? stagedTime = _gameStatsService.TryGetAchievementState(change.Id, out _, out uint time) ? time : null;
                         undo.Add(new PendingUndo(
                             change.Id,
                             Undo: () => _gameStatsService.SetAchievement(change.Id, current),
-                            IsGone: () => _gameStatsService.TryGetAchievementState(change.Id, out bool now) && now != change.Unlock));
+                            IsGone: () => IsAchievementChangeGone(change, stagedTime)));
                         applied.Add(change);
                     }
 
@@ -178,6 +180,23 @@ namespace RunGame.Services
 
                 return new BatchWriteResult(null, applied, alreadyInState, rejected, statistics.Count);
             }
+        }
+
+        /// <summary>
+        /// Whether Steam no longer holds an abandoned achievement change; null if that cannot be told.
+        /// </summary>
+        private bool? IsAchievementChangeGone(AchievementChange change, uint? stagedTime)
+        {
+            if (!_gameStatsService.TryGetAchievementState(change.Id, out bool now, out uint time))
+                return null;
+            if (now != change.Unlock)
+                return true;
+            if (!change.Unlock)
+                return false;
+
+            // Still unlocked: with another unlock time it is the game's own unlock, and taking that
+            // back would lose it for good.
+            return stagedTime is null ? null : time != stagedTime;
         }
 
         private string? StageStatistics(IReadOnlyList<StatInfo> statistics, List<PendingUndo> undo)
@@ -217,7 +236,8 @@ namespace RunGame.Services
                 {
                     // By the time of a retry, a reload may have dropped the change and the game may
                     // have moved on. Writing the old value then would destroy real progress.
-                    if ((isRetry && leftover.IsGone()) || leftover.Undo())
+                    bool? gone = isRetry ? leftover.IsGone() : false;
+                    if (gone == true || (gone == false && leftover.Undo()))
                     {
                         return true;
                     }

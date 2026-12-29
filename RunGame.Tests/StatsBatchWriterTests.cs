@@ -193,6 +193,29 @@ namespace RunGame.Tests
             Assert.Equal(2f, steam.Committed("f"));
         }
 
+        [Theory]
+        [InlineData(true, "B=True")] // The game has really unlocked A since: it must stay unlocked.
+        [InlineData(false, "B=True")] // A is still the abandoned change: it is taken back.
+        public void Write_AbandonedUnlock_IsTakenBackOnlyWhileItIsStillOurs(bool gameUnlockedIt, string expected)
+        {
+            var steam = new FakeSteam { StoreFails = true }.Has("A", false).Has("B", false);
+            steam.Refuses = (id, value) => id == "A" && value.Equals(false);
+            var writer = steam.CreateWriter();
+            Assert.False(writer.Write([Unlock("A")], []).Succeeded);
+
+            if (gameUnlockedIt)
+            {
+                steam.Reload();
+                steam.Has("A", true);
+            }
+            steam.Refuses = (_, _) => false;
+            steam.StoreFails = false;
+
+            Assert.True(writer.Write([Unlock("B")], []).Succeeded);
+            Assert.Equal([expected], steam.Commits);
+            Assert.Equal(gameUnlockedIt, steam.Committed("A"));
+        }
+
         [Fact]
         public void Write_ExceptionHalfway_IsAFailureThatLeavesNothingPending()
         {

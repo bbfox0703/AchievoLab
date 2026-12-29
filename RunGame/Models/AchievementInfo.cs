@@ -27,13 +27,14 @@ namespace RunGame.Models
                 if (_isAchieved != value)
                 {
                     _isAchieved = value;
+                    // Before any notification: a handler may load the new icon synchronously from the
+                    // cache, and clearing afterwards would throw that one away.
+                    IconImage = null;
                     OnPropertyChanged(nameof(IsAchieved));
                     OnPropertyChanged(nameof(IconUrl));
                     OnPropertyChanged(nameof(IsLockVisible));
                     OnPropertyChanged(nameof(IsModified));
                     OnPropertyChanged(nameof(StatusText));
-                    // Clear cached icon so it will be reloaded with the correct state
-                    IconImage = null;
                 }
             }
         }

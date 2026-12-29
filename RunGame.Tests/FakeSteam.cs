@@ -76,8 +76,10 @@ namespace RunGame.Tests
 
         public bool GetAchievementAndUnlockTime(string id, out bool achieved, out uint unlockTime)
         {
-            unlockTime = 0;
-            return Read(id, out achieved);
+            bool known = Read(id, out achieved);
+            // A pending unlock is stamped when it is made, a real one when the game made it.
+            unlockTime = !achieved ? 0u : _pending.ContainsKey(id) ? 1000u : 2000u;
+            return known;
         }
 
         public bool SetAchievement(string id, bool achieved) => Write(id, achieved);

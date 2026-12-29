@@ -240,6 +240,22 @@ namespace RunGame.Tests
         }
 
         [Fact]
+        public void SeveralGivenUpTogether_AreAllNamedInEachReason()
+        {
+            Load(Ordinary("A"), Ordinary("B"));
+            Schedule("A", 1);
+            Schedule("B", 1);
+            _steam.StoreFails = true;
+
+            for (int i = 0; i < AchievementTimerService.MaxAttempts; i++)
+                _clock.Advance(3600);
+
+            // The status line shows only the last one.
+            Assert.Equal(2, _removed.Count);
+            Assert.All(_removed, r => Assert.Contains("'A', 'B'", r.Item2));
+        }
+
+        [Fact]
         public void RetryDelay_GrowsUpToALimit()
         {
             Load(Ordinary("A"));

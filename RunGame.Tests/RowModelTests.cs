@@ -9,6 +9,24 @@ namespace RunGame.Tests
 {
     public class RowModelTests
     {
+        [Fact]
+        public void IsAchieved_KeepsAnIconThatAHandlerLoadsSynchronously()
+        {
+            // Never drawn, so it needs no rendering platform.
+            var icon = (Avalonia.Media.Imaging.Bitmap)System.Runtime.CompilerServices.RuntimeHelpers
+                .GetUninitializedObject(typeof(Avalonia.Media.Imaging.Bitmap));
+            var row = Rows.Achievement("A");
+            row.PropertyChanged += (_, e) =>
+            {
+                // What happens when the coloured icon is already cached.
+                if (e.PropertyName == nameof(AchievementInfo.IsAchieved)) row.IconImage = icon;
+            };
+
+            row.IsAchieved = true;
+
+            Assert.Same(icon, row.IconImage);
+        }
+
         private static void WithCulture(string name, Action action)
         {
             var previous = CultureInfo.CurrentCulture;

@@ -442,8 +442,11 @@ namespace RunGame.Services
                     $"{retrying} scheduled unlock(s) FAILED, retrying in {delay.TotalSeconds:F0}s (attempt {attempt} of {MaxAttempts}): {reason}");
             }
 
+            // One text naming them all: each call replaces the status line.
+            string givenUpReason = $"Scheduled unlock of {string.Join(", ", givenUp.Select(id => $"'{id}'"))}" +
+                                   $" given up after {MaxAttempts} attempts; still LOCKED. {reason}";
             foreach (var id in givenUp)
-                ScheduleRemoved?.Invoke(id, $"Scheduled unlock of '{id}' given up after {MaxAttempts} attempts; it is still LOCKED. {reason}");
+                ScheduleRemoved?.Invoke(id, givenUpReason);
         }
 
         private static TimeSpan RetryDelay(int attempts)
