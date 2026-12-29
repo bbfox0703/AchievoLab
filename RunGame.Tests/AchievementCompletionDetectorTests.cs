@@ -99,6 +99,26 @@ namespace RunGame.Tests
         [InlineData("다른 모든 도전 과제를 완료하세요")]
         [InlineData("게임 본편의 업적을 모두 달성하십시오.")]
         [InlineData("모든 도전 과제 달성")]
+        // Wording outside the known patterns still counts: missing one cannot be undone.
+        [InlineData("Unlock all achievements for Hollow Knight")]
+        [InlineData("Unlock all achievements in World of Goo")]
+        [InlineData("Obtain all achievements in World War Z")]
+        [InlineData("Unlock all achievements in this title")]
+        [InlineData("Unlock all achievements on this list")]
+        [InlineData("Unlock all achievements for 100% completion")]
+        [InlineData("Unlock all achievements in the Stanley Parable")]
+        [InlineData("Unlock all in game achievements")]
+        [InlineData("Unlock all your achievements")]
+        [InlineData("Unlock all of your other achievements")]
+        [InlineData("Unlock all regular achievements")]
+        [InlineData("Earn every last achievement")]
+        [InlineData("Unlock all (other) achievements")]
+        [InlineData("Unlock all \"Hades\" achievements")]
+        [InlineData("Unlock all the Hades achievements")]
+        [InlineData("Unlock all of the Hades achievements")]
+        [InlineData("Earn all 50 trophies")]
+        [InlineData("Obtain all 50 trophies")]
+        [InlineData("ゲーム内全実績を解除")]
         public void IsUnlockAllText_MatchesCompletionistPhrases(string text)
         {
             Assert.True(AchievementCompletionDetector.IsUnlockAllText(text));

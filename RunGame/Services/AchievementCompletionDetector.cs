@@ -13,9 +13,10 @@ namespace RunGame.Services
     /// not unlocked before all of the others are.
     /// </summary>
     /// <remarks>
-    /// Matching covers the whole-game wordings only. An achievement for finishing one category
-    /// ("Earn all Card-related achievements") must stay unmatched, or the guard would withhold it
-    /// until the entire game is done. Both the localized (<see cref="AchievementInfo.Name"/>,
+    /// An achievement for finishing one category ("Earn all Card-related achievements") must stay
+    /// unmatched, or the guard would withhold it until the entire game is done. Wording that is
+    /// merely unfamiliar counts as a completionist: a false match only delays an unlock, while a
+    /// missed one lets through an unlock that cannot be undone. Both the localized (<see cref="AchievementInfo.Name"/>,
     /// <see cref="AchievementInfo.Description"/>) and the always-populated English
     /// (<see cref="AchievementInfo.EnglishName"/>, <see cref="AchievementInfo.EnglishDescription"/>)
     /// fields are checked, so the achievement is still recognized regardless of the currently
@@ -44,23 +45,26 @@ namespace RunGame.Services
             @"(?<!\b(?:and|or|&|mode|difficulty|dlc|event|festival|week|season|expansion|multiplayer|co-?op|" +
             @"gold|silver|bronze|hidden|secret)\s+)" + EnFiller + @"{0,4}";
 
-        // Rejects a phrase narrowed to one part of the game ("... for the killing of the boss",
-        // "... in the dungeon") while keeping "... in the game" and "... in Astroneer".
+        // Rejects a phrase clearly narrowed to one part of the game ("... for the killing of the
+        // boss", "... in the dungeon", "... in Chapter 3"). A capitalised word is taken for the game's
+        // title, so "... for Hollow Knight" and "... in World of Goo" still match.
         private const string EnNotNarrowed =
-            @"(?!\s+(?:(?:for|on|during)\s+(?!" + EnWholeGame + @")" +
-            @"|(?:of|from|in)\s+(?!" + EnWholeGame + @")(?:(?-i:the|this|each|every|any)\s|" +
-            @"(?:chapter|world|act|level|stage|area|zone|region|episode|season|part|mission|quest|mode|map|new\s+game)\b)" +
+            @"(?!\s+(?:(?:for|on|during|of|from|in)\s+(?!" + EnWholeGame + @")(?:(?-i:(?:the|this|each|every|any)\s+[a-z])|" +
+            @"(?-i:" + EnArea + @")\b|" + EnArea + @"\s+(?:\d|[ivx]+\b|one\b|two\b|three\b|four\b|five\b))" +
             @"|(?:related|associated|tied|linked)\b))";
+        private const string EnArea =
+            @"(?:chapter|world|act|level|stage|area|zone|region|episode|season|part|mission|quest|mode|map|new\s+game)";
         private const string EnWholeGame =
-            @"(?:(?:the|this)\s+)?(?:(?:base|main|full|entire|whole|original|current|core)\s+)*(?:game|steam)\b";
+            @"(?:(?:the|this)\s+)?(?:(?:base|main|full|entire|whole|original|current|core)\s+)*" +
+            @"(?:game|steam|title|list|collection|version|completion)\b";
 
         private const string EnCount = @"(?:\d+\s+)";
 
         private const string EnAchievements =
             @"(?:(?:" + EnFiller + @"|" + EnCount + @"){0,6}|" + EnTitle + @")achievements?\b" + EnNotNarrowed;
 
-        // PlayStation-style ports reuse the trophy wording. A counted "all 30 trophies" is left out:
-        // those are collectibles inside the game.
+        // PlayStation-style ports reuse the trophy wording. A counted "all 30 trophies" is handled by
+        // EnglishLooseRegex, because it depends on the verb.
         private const string EnTrophies = EnFiller + @"{0,6}troph(?:y|ies)\b" + EnNotNarrowed;
 
         [GeneratedRegex(
@@ -70,6 +74,23 @@ namespace RunGame.Services
             EnAll + @"(?:" + EnAchievements + @"|" + EnTrophies + @")",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
         private static partial Regex EnglishRegex();
+
+        // Anything else within three words of the noun, unless a word names a category.
+        private const string EnAnyWords =
+            @"(?:(?!\S*-(?:related|themed|based|specific)\b|" +
+            @"(?:and|or|&|dlc|hidden|secret|events?|festival|week|day|season(?:al)?|heroic|story|combat|campaign|" +
+            @"online|multiplayer|co-?op|expansion|gold|silver|bronze|mode|difficulty|chapter|quest|mission)\b)" +
+            @"\S+(?<![.!?;,])\s+){0,3}";
+
+        [GeneratedRegex(
+            @"\b(?:unlock(?:s|ed|ing)?|earn(?:s|ed|ing)?|obtain(?:s|ed|ing)?|acquir(?:es?|ed|ing)|" +
+            @"achiev(?:es?|ed|ing)|attain(?:s|ed|ing)?|receiv(?:es?|ed|ing))\s+" +
+            EnAll + @"(?:of\s+(?:the\s+)?)?" + EnAnyWords + @"(?:achievements?|troph(?:y|ies))\b" + EnNotNarrowed +
+            // Counted or qualified trophies that are "collected" are usually items inside the game.
+            @"|\bcollect(?:s|ed|ing)?\s+" +
+            EnAll + @"(?:of\s+(?:the\s+)?)?" + EnAnyWords + @"achievements?\b" + EnNotNarrowed,
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+        private static partial Regex EnglishLooseRegex();
 
         // "Complete" and "clear" are also used for ordinary categories, so only filler words may
         // stand between them and the noun.
@@ -115,7 +136,7 @@ namespace RunGame.Services
         private const string JaNoun = @"(?:実績|アチーブメント|トロフィー)";
 
         [GeneratedRegex(
-            @"(?:(?:すべて|全て|全部|あらゆる)の|" + CjkBareAll + @")" +
+            @"(?:(?:すべて|全て|全部|あらゆる)の|(?<![安完])全)" +
             @"(?:\s|(?:他|ほか|残り|本編|ゲーム[内中]?)の|その){0,4}(?:" + CjkTitle + @"\s*の?\s*)?" +
             JaNoun + @"(?!\s*(?:以外|ポイント|目録|リスト))" +
             // "実績をすべて獲得した", "実績コンプリート"
@@ -156,6 +177,7 @@ namespace RunGame.Services
             if (string.IsNullOrWhiteSpace(text)) return false;
 
             return EnglishRegex().IsMatch(text)
+                || EnglishLooseRegex().IsMatch(text)
                 || EnglishCompleteRegex().IsMatch(text)
                 || EnglishPassiveRegex().IsMatch(text)
                 || ChineseRegex().IsMatch(text)
