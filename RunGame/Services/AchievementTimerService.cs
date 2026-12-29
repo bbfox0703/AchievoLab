@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
-using RunGame.Models;
-using RunGame.Services;
+using System.Threading;
 using CommonUtilities;
 
 namespace RunGame.Services
@@ -17,43 +15,67 @@ namespace RunGame.Services
 
     /// <summary>
     /// Manages scheduled achievement unlocks with automatic batching to minimize Steam API calls.
-    /// Checks every second for achievements that should be unlocked, then batches unlocks to reduce
-    /// the number of StoreStats() calls sent to Steam.
     /// </summary>
+    /// <remarks>
+    /// A schedule leaves the service in one of four ways: its unlock is committed
+    /// (<see cref="AchievementUnlocked"/>), it is cancelled, or it is dropped because of completionist
+    /// protection or repeated refusals by Steam (<see cref="ScheduleRemoved"/>). Until then it stays
+    /// queued; a failed attempt is taken back out of Steam's pending buffer and tried again later.
+    /// </remarks>
     public class AchievementTimerService : IDisposable
     {
-        private readonly GameStatsService _gameStatsService;
-        // _state guards _scheduledAchievements, _pendingUnlocks, _snapshot, _unlockedSinceReload —
-        // mutated from the System.Threading.Timer thread + UI thread.
-        private readonly object _state = new();
-        private readonly Dictionary<string, DateTime> _scheduledAchievements = new();
-        private readonly System.Threading.Timer _timer;
-        private readonly List<string> _pendingUnlocks = new();
-        private volatile bool _disposed = false;
+        /// <summary>How often a schedule is tried before it is given up.</summary>
+        public const int MaxAttempts = 8;
 
-        // Immutable per-achievement state snapshot pushed from the UI on every (re)load. Used to
-        // classify completionist achievements and to run the write-time protection guard without
-        // touching UI-thread-owned collections.
+        private static readonly TimeSpan TickInterval = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// One pending unlock. Rescheduling replaces the object, so comparing references tells
+        /// whether an entry is still the one a commit was started for.
+        /// </summary>
+        private sealed class Schedule(DateTime timeUtc)
+        {
+            public DateTime TimeUtc { get; } = timeUtc;
+            public int Attempts { get; set; }
+            public DateTime NotBeforeUtc { get; set; }
+        }
+
+        private readonly StatsBatchWriter _writer;
+        private readonly TimeProvider _clock;
+        private readonly ITimer _timer;
+
+        // _state guards _schedules, _snapshot and _retryAllAfterUtc, which the timer thread, the UI
+        // thread and Store's background thread all touch. Never call the writer while holding it: the
+        // writer calls back into OnAchievementsCommitted and MayStillUnlock.
+        private readonly object _state = new();
+        private readonly Dictionary<string, Schedule> _schedules = new();
         private readonly Dictionary<string, AchievementState> _snapshot = new();
 
-        // Achievements this service has unlocked since the last pushed snapshot (their unlock is not
-        // yet reflected in _snapshot). Counted as "will be unlocked" by the guard.
-        private readonly HashSet<string> _unlockedSinceReload = new();
+        // Set after StoreStats failed. That concerns every schedule, and holding all of them back also
+        // keeps the order the user set.
+        private DateTime _retryAllAfterUtc;
 
-        // Guards against overlapping timer callbacks: the tick is now 100ms (0.1s resolution) and a
-        // single pass can perform Steam I/O that may take longer than the interval.
+        private volatile bool _disposed;
+
+        // Guards against overlapping timer callbacks: a single pass can perform Steam I/O that takes
+        // longer than the interval.
         private int _inCallback;
 
-        // Backing field for SchedulingEnabled: written from the UI thread, read every tick on the
-        // timer thread, so it must be volatile (same reason as _disposed).
+        // Written from the UI thread, read on the timer thread.
         private volatile bool _schedulingEnabled;
+        private volatile bool _protectionEnabled = true;
 
         /// <summary>
         /// Gets or sets whether completionist protection is enabled (mirrors the UI opt-in).
-        /// When true, a completionist achievement scheduled at the same time as others is only
-        /// unlocked once every other (non-protected) achievement is already unlocked.
+        /// When true, a completionist achievement is only unlocked once every other (non-protected)
+        /// achievement is already unlocked.
         /// </summary>
-        public bool ProtectionEnabled { get; set; } = true;
+        public bool ProtectionEnabled
+        {
+            get => _protectionEnabled;
+            set => _protectionEnabled = value;
+        }
 
         /// <summary>
         /// Gets or sets whether scheduled unlocks are actually committed — the master switch behind
@@ -63,6 +85,7 @@ namespace RunGame.Services
         /// Pausing keeps every schedule intact: nothing is cancelled and nothing is committed.
         /// Schedules that fall due while paused are committed on the first tick after resuming,
         /// still in ascending scheduled-time order, so the write order the user set is preserved.
+        /// Pausing also stops such a backlog between two distinct times.
         /// </para>
         /// </summary>
         public bool SchedulingEnabled
@@ -79,39 +102,49 @@ namespace RunGame.Services
         }
 
         /// <summary>
-        /// Occurs when the service status changes (e.g., achievement unlocked, stats stored).
+        /// Occurs when the service status changes (e.g., stats stored, a commit failed).
         /// </summary>
         public event Action<string>? StatusUpdated;
 
         /// <summary>
-        /// Occurs when an achievement is unlocked by the timer service.
+        /// Occurs when a scheduled achievement is unlocked and committed.
         /// The string parameter is the achievement ID that was unlocked.
         /// </summary>
         public event Action<string>? AchievementUnlocked;
 
         /// <summary>
-        /// Initializes a new instance of the <see cref="AchievementTimerService"/> class.
-        /// Starts a timer that checks every second for scheduled achievements to unlock.
+        /// Occurs when the service drops a schedule without unlocking the achievement.
+        /// The parameters are the achievement ID and the reason to show.
         /// </summary>
-        /// <param name="gameStatsService">The game stats service used to unlock achievements and store stats.</param>
-        public AchievementTimerService(GameStatsService gameStatsService)
+        public event Action<string, string>? ScheduleRemoved;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="AchievementTimerService"/> class and starts
+        /// checking for due schedules.
+        /// </summary>
+        /// <param name="writer">Writes to Steam; shared with Store so the two never mix batches.</param>
+        /// <param name="timeProvider">Clock and timer source, or null for the system's.</param>
+        public AchievementTimerService(StatsBatchWriter writer, TimeProvider? timeProvider = null)
         {
-            _gameStatsService = gameStatsService;
+            _writer = writer;
+            _clock = timeProvider ?? TimeProvider.System;
+            _writer.AchievementsCommitted += OnAchievementsCommitted;
 
             // Check every 100ms so scheduled unlocks fire at 0.1-second resolution.
-            _timer = new System.Threading.Timer(CheckScheduledAchievements, null,
-                TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(100));
+            _timer = _clock.CreateTimer(CheckScheduledAchievements, null, TickInterval, TickInterval);
 
             AppLogger.LogDebug("AchievementTimerService initialized");
         }
 
+        private DateTime UtcNow => _clock.GetUtcNow().UtcDateTime;
+
         /// <summary>
-        /// Schedules an achievement to be unlocked at a specific time.
-        /// If the unlock time is in the past, the schedule is ignored.
+        /// Schedules an achievement to be unlocked at a specific time, replacing any earlier schedule.
         /// </summary>
         /// <param name="achievementId">The unique achievement identifier.</param>
         /// <param name="unlockTime">The date and time when the achievement should be unlocked.</param>
-        public void ScheduleAchievement(string achievementId, DateTime unlockTime)
+        /// <returns>False if the time has already passed, in which case nothing changes.</returns>
+        public bool ScheduleAchievement(string achievementId, DateTime unlockTime)
         {
             // Normalize to UTC so DST shifts don't shift the schedule.
             // Unspecified kind is treated as Local (typical for callers using DateTime.Now-based input).
@@ -119,17 +152,18 @@ namespace RunGame.Services
                 ? unlockTime
                 : unlockTime.ToUniversalTime();
 
-            if (unlockUtc <= DateTime.UtcNow)
+            if (unlockUtc <= UtcNow)
             {
                 AppLogger.LogDebug($"Unlock time {unlockTime} is in the past, ignoring schedule for {achievementId}");
-                return;
+                return false;
             }
 
             lock (_state)
             {
-                _scheduledAchievements[achievementId] = unlockUtc;
+                _schedules[achievementId] = new Schedule(unlockUtc);
             }
             AppLogger.LogDebug($"Scheduled achievement {achievementId} to unlock at {unlockTime}");
+            return true;
         }
 
         /// <summary>
@@ -141,7 +175,7 @@ namespace RunGame.Services
             bool removed;
             lock (_state)
             {
-                removed = _scheduledAchievements.Remove(achievementId);
+                removed = _schedules.Remove(achievementId);
             }
             if (removed)
             {
@@ -159,8 +193,8 @@ namespace RunGame.Services
             lock (_state)
             {
                 // Return as Local so existing UI binding semantics are preserved.
-                return _scheduledAchievements.TryGetValue(achievementId, out var timeUtc)
-                    ? timeUtc.ToLocalTime()
+                return _schedules.TryGetValue(achievementId, out var schedule)
+                    ? schedule.TimeUtc.ToLocalTime()
                     : null;
             }
         }
@@ -173,7 +207,7 @@ namespace RunGame.Services
         {
             lock (_state)
             {
-                return _scheduledAchievements.ToDictionary(kv => kv.Key, kv => kv.Value.ToLocalTime());
+                return _schedules.ToDictionary(kv => kv.Key, kv => kv.Value.TimeUtc.ToLocalTime());
             }
         }
 
@@ -184,133 +218,65 @@ namespace RunGame.Services
         public void NotifyStatsReloaded()
         {
             int count;
-            double? secondsToNext = null;
+            DateTime nextUtc;
             lock (_state)
             {
-                count = _scheduledAchievements.Count;
-                if (count > 0)
-                {
-                    var nextUtc = GetNextScheduledTimeUtcUnlocked();
-                    if (nextUtc.HasValue)
-                    {
-                        secondsToNext = (nextUtc.Value - DateTime.UtcNow).TotalSeconds;
-                    }
-                }
+                count = _schedules.Count;
+                if (count == 0)
+                    return;
+                nextUtc = _schedules.Values.Min(s => s.TimeUtc);
             }
-            if (count > 0 && secondsToNext.HasValue)
-            {
-                StatusUpdated?.Invoke($"Stats reloaded. {count} timer{(count != 1 ? "s" : "")} active, next in {secondsToNext.Value:F0}s");
-            }
+
+            double secondsToNext = Math.Max(0, (nextUtc - UtcNow).TotalSeconds);
+            StatusUpdated?.Invoke($"Stats reloaded. {count} timer{(count != 1 ? "s" : "")} active, next in {secondsToNext:F0}s");
         }
 
         /// <summary>
-        /// Replaces the per-achievement state snapshot. Called by the UI whenever achievements are
+        /// Updates the per-achievement state snapshot. Called by the UI whenever achievements are
         /// (re)loaded so the service can classify completionist achievements and run the write-time
-        /// protection guard without reading UI-thread-owned data. Clears the "unlocked since reload"
-        /// delta because the fresh snapshot already reflects those unlocks.
+        /// protection guard without reading UI-thread-owned data.
         /// </summary>
-        /// <param name="states">The current state of every achievement in the game.</param>
+        /// <param name="states">
+        /// The state of every achievement in the game, read inside
+        /// <see cref="StatsBatchWriter.RunExclusive"/> together with this call so no commit can fall
+        /// between the two. Achievements missing from it keep their last known state: one that could
+        /// not be read this time must not stop counting as locked.
+        /// </param>
         public void UpdateAchievementSnapshot(IEnumerable<AchievementState> states)
         {
             lock (_state)
             {
-                _snapshot.Clear();
                 foreach (var s in states)
                 {
                     if (!string.IsNullOrEmpty(s.Id))
                         _snapshot[s.Id] = s;
                 }
-                _unlockedSinceReload.Clear();
             }
         }
 
         /// <summary>
-        /// Timer callback that checks for achievements scheduled to be unlocked.
-        /// Due achievements are committed in ascending scheduled-time order, one StoreStats per
-        /// distinct time, so the write/commit sequence matches the times the user set (an earlier
-        /// scheduled time is committed before a later one). Achievements sharing the exact same time
-        /// are committed together in a single StoreStats. A game's completionist ("unlock every
-        /// achievement") achievement is always committed LAST, after every other due achievement, and
-        /// — when <see cref="ProtectionEnabled"/> is true — only if every other non-protected
-        /// achievement is already unlocked or is being unlocked in this same pass.
+        /// Keeps the snapshot current with every commit, whether it came from here or from Store.
         /// </summary>
-        /// <param name="state">Timer state (unused).</param>
+        private void OnAchievementsCommitted(IReadOnlyList<AchievementChange> changes)
+        {
+            lock (_state)
+            {
+                foreach (var change in changes)
+                {
+                    var known = _snapshot.GetValueOrDefault(change.Id, new AchievementState(change.Id, false, false, false));
+                    _snapshot[change.Id] = known with { IsAchieved = change.Unlock };
+                }
+            }
+        }
+
         private void CheckScheduledAchievements(object? state)
         {
-            // Skip this tick if scheduling is paused (Timer toggle off — schedules are kept, just not
-            // committed), if the previous tick is still running (100ms interval + Steam I/O), or if
-            // the service has been disposed (window closing) so we don't touch a torn-down Steam client.
-            if (_disposed || !_schedulingEnabled ||
-                System.Threading.Interlocked.CompareExchange(ref _inCallback, 1, 0) != 0)
+            if (!CanCommit || Interlocked.CompareExchange(ref _inCallback, 1, 0) != 0)
                 return;
 
             try
             {
-                var nowUtc = DateTime.UtcNow;
-
-                // Snapshot due achievements + the pushed state map under lock, release during Steam I/O.
-                List<KeyValuePair<string, DateTime>> due;
-                Dictionary<string, AchievementState> snapshot;
-                lock (_state)
-                {
-                    due = _scheduledAchievements.Where(kvp => kvp.Value <= nowUtc).ToList();
-                    snapshot = new Dictionary<string, AchievementState>(_snapshot);
-                }
-                if (due.Count == 0)
-                    return;
-
-                bool IsCompletionist(string id) => snapshot.TryGetValue(id, out var s) && s.IsCompletionist;
-
-                var dueOthers = due.Where(kvp => !IsCompletionist(kvp.Key)).ToList();
-                var dueCompletionists = due.Where(kvp => IsCompletionist(kvp.Key)).ToList();
-
-                // ---- Phase 1: non-completionist unlocks, committed in scheduled-time order ----
-                // One StoreStats per distinct time: an earlier-scheduled unlock commits before a
-                // later one, while achievements sharing the exact same time commit together.
-                foreach (var group in dueOthers.GroupBy(kvp => kvp.Value).OrderBy(g => g.Key))
-                {
-                    bool groupUnlocked = false;
-                    foreach (var kvp in group)
-                    {
-                        if (UnlockOne(kvp.Key, kvp.Value, nowUtc))
-                            groupUnlocked = true;
-                        lock (_state) { _scheduledAchievements.Remove(kvp.Key); }
-                    }
-                    if (groupUnlocked)
-                        StoreNow(nowUtc);
-                }
-
-                if (dueCompletionists.Count == 0)
-                    return;
-
-                // ---- Phase 2: completionists, written LAST (after every other due achievement) ----
-                // Everything above is already committed, so what counts as "already unlocked" for the
-                // guard is everything unlocked since the last snapshot (this pass + prior timer unlocks).
-                HashSet<string> unlockedView;
-                lock (_state) { unlockedView = new HashSet<string>(_unlockedSinceReload); }
-
-                foreach (var group in dueCompletionists.GroupBy(kvp => kvp.Value).OrderBy(g => g.Key))
-                {
-                    bool groupUnlocked = false;
-                    foreach (var kvp in group)
-                    {
-                        var id = kvp.Key;
-
-                        if (ProtectionEnabled && !IsCompletionistSafe(id, snapshot, unlockedView, out int remaining))
-                        {
-                            AppLogger.LogDebug($"Completionist protection: skipping scheduled unlock of {id} ({remaining} still locked)");
-                            StatusUpdated?.Invoke($"Completionist protection: skipped scheduled '{id}' — {remaining} achievement(s) still locked");
-                            lock (_state) { _scheduledAchievements.Remove(id); }
-                            continue;
-                        }
-
-                        if (UnlockOne(id, kvp.Value, nowUtc))
-                            groupUnlocked = true;
-                        lock (_state) { _scheduledAchievements.Remove(id); }
-                    }
-                    if (groupUnlocked)
-                        StoreNow(nowUtc);
-                }
+                CommitDueSchedules(UtcNow);
             }
             catch (Exception ex)
             {
@@ -318,102 +284,222 @@ namespace RunGame.Services
             }
             finally
             {
-                System.Threading.Interlocked.Exchange(ref _inCallback, 0);
+                Interlocked.Exchange(ref _inCallback, 0);
             }
         }
 
-        /// <summary>
-        /// Returns whether a completionist achievement is safe to unlock now: every OTHER non-protected
-        /// achievement in the snapshot must be already unlocked, or unlocked by the timer since the last
-        /// snapshot (<paramref name="unlockedView"/>). Protected achievements are excluded because the
-        /// tool can never toggle them. Outputs how many are still locked.
-        /// </summary>
-        private static bool IsCompletionistSafe(
-            string completionistId,
-            Dictionary<string, AchievementState> snapshot,
-            HashSet<string> unlockedView,
-            out int remaining)
-        {
-            remaining = 0;
-            foreach (var s in snapshot.Values)
-            {
-                if (s.Id == completionistId) continue;
-                if (s.IsProtected) continue;
-                if (s.IsAchieved || unlockedView.Contains(s.Id)) continue;
-                remaining++;
-            }
-            return remaining == 0;
-        }
+        private bool CanCommit => !_disposed && _schedulingEnabled;
 
         /// <summary>
-        /// Sets a single achievement to unlocked and, on success, records it as pending and notifies
-        /// the UI. Does not commit to Steam (the caller decides when to call StoreStats).
+        /// Commits everything that is due, one StoreStats per distinct scheduled time in ascending
+        /// order, so the commit sequence matches the times the user set. A game's completionist
+        /// ("unlock every achievement") achievement is always committed after every other due one.
         /// </summary>
-        /// <returns><c>true</c> if the achievement was set successfully.</returns>
-        private bool UnlockOne(string achievementId, DateTime scheduledTimeUtc, DateTime nowUtc)
+        /// <remarks>
+        /// The next group is looked up again after each commit, so pausing, cancelling, rescheduling
+        /// and the results of earlier groups all take effect between two groups.
+        /// </remarks>
+        private void CommitDueSchedules(DateTime nowUtc)
         {
-            AppLogger.LogDebug($"Unlocking scheduled achievement {achievementId} (scheduled for {scheduledTimeUtc.ToLocalTime()}, now {nowUtc.ToLocalTime()})");
-
-            if (_gameStatsService.SetAchievement(achievementId, true))
+            while (CanCommit)
             {
-                AppLogger.LogDebug($"Successfully set achievement {achievementId} to unlocked");
-                lock (_state)
+                var group = TakeNextGroup(nowUtc, out var dropped, out string dropReason);
+
+                foreach (var id in dropped)
                 {
-                    _pendingUnlocks.Add(achievementId);
-                    _unlockedSinceReload.Add(achievementId);
+                    AppLogger.LogDebug($"Dropped scheduled unlock of {id}: {dropReason}");
+                    ScheduleRemoved?.Invoke(id, dropReason);
                 }
-                AchievementUnlocked?.Invoke(achievementId);
-                return true;
-            }
 
-            AppLogger.LogDebug($"Failed to unlock achievement {achievementId}");
-            return false;
+                if (group.Count == 0)
+                    return;
+
+                CommitGroup(group, nowUtc);
+            }
         }
 
         /// <summary>
-        /// Commits all pending unlocks to Steam immediately and reports the result.
+        /// Finds the schedules to commit next. Due completionists that protection forbids are removed
+        /// and returned in <paramref name="dropped"/>.
         /// </summary>
-        private void StoreNow(DateTime nowUtc)
+        private Dictionary<string, Schedule> TakeNextGroup(DateTime nowUtc, out List<string> dropped, out string dropReason)
         {
-            _gameStatsService.StoreStats();
-            int unlockCount;
+            dropped = [];
+            dropReason = string.Empty;
+
             lock (_state)
             {
-                unlockCount = _pendingUnlocks.Count;
-                _pendingUnlocks.Clear();
+                if (nowUtc < _retryAllAfterUtc)
+                    return [];
+
+                var due = _schedules.Where(kv => kv.Value.TimeUtc <= nowUtc).ToList();
+                var others = due.Where(kv => !IsCompletionist(kv.Key)).ToList();
+
+                // As long as another due achievement is waiting for a retry, completionists wait too:
+                // they come last, and whether they are allowed at all is only known after it.
+                var candidates = others.Count > 0 ? others : due;
+
+                if (others.Count == 0 && due.Count > 0 && ProtectionEnabled)
+                {
+                    int stillLocked = CountAchievementsBlockingCompletionists();
+                    if (stillLocked > 0)
+                    {
+                        dropped = due.Select(kv => kv.Key).ToList();
+                        dropped.ForEach(id => _schedules.Remove(id));
+                        dropReason = $"Completionist protection: skipped scheduled {string.Join(", ", dropped.Select(id => $"'{id}'"))}" +
+                                     $" — {stillLocked} achievement(s) still locked";
+                        return [];
+                    }
+                }
+
+                var ready = candidates.Where(kv => kv.Value.NotBeforeUtc <= nowUtc).ToList();
+                if (ready.Count == 0)
+                    return [];
+
+                var earliest = ready.Min(kv => kv.Value.TimeUtc);
+                return ready.Where(kv => kv.Value.TimeUtc == earliest).ToDictionary(kv => kv.Key, kv => kv.Value);
             }
-            AppLogger.LogDebug($"Stored {unlockCount} achievement unlocks to Steam");
-            StatusUpdated?.Invoke($"Stored {unlockCount} achievement unlock{(unlockCount != 1 ? "s" : "")} to Steam at {nowUtc.ToLocalTime():HH:mm:ss.f}");
         }
 
+        private bool IsCompletionist(string id) => _snapshot.TryGetValue(id, out var s) && s.IsCompletionist;
+
         /// <summary>
-        /// Returns the next scheduled UTC unlock time. Caller must hold <c>_state</c>.
+        /// Counts the locked achievements that make it too early for a due completionist. Protected
+        /// ones are excluded because the tool can never toggle them. Other completionists are
+        /// excluded only while they are scheduled themselves: two of them would otherwise block each
+        /// other forever, but one nobody scheduled may really be an ordinary achievement whose text
+        /// merely looks like a completionist's. The due ones are scheduled, so they never count.
+        /// Caller must hold <c>_state</c>.
         /// </summary>
-        private DateTime? GetNextScheduledTimeUtcUnlocked()
-        {
-            if (_scheduledAchievements.Count == 0)
-                return null;
+        private int CountAchievementsBlockingCompletionists() =>
+            _snapshot.Values.Count(s =>
+                !s.IsAchieved && !s.IsProtected && !(s.IsCompletionist && _schedules.ContainsKey(s.Id)));
 
-            return _scheduledAchievements.Values.Min();
+        /// <summary>
+        /// Writes one group and settles every schedule in it. Events are raised after all locks are
+        /// released.
+        /// </summary>
+        private void CommitGroup(Dictionary<string, Schedule> group, DateTime nowUtc)
+        {
+            AppLogger.LogDebug($"Unlocking {string.Join(", ", group.Keys)} (scheduled for {group.Values.First().TimeUtc.ToLocalTime()})");
+
+            var changes = group.Keys.Select(id => new AchievementChange(id, true)).ToList();
+            var result = _writer.Write(changes, [], skipRejected: true, stillWanted: id => MayStillUnlock(id, group[id]));
+
+            var failedIds = result.Succeeded ? result.Rejected : group.Keys.ToList();
+            var givenUp = new List<string>();
+            int attempt = 0;
+            int retrying = 0;
+            var delay = TimeSpan.Zero;
+
+            lock (_state)
+            {
+                foreach (var change in result.Applied)
+                {
+                    // Only if untouched: a reschedule made while Steam was busy stays.
+                    if (IsStillScheduled(change.Id, group[change.Id]))
+                        _schedules.Remove(change.Id);
+                }
+
+                foreach (var id in failedIds.Where(id => IsStillScheduled(id, group[id])))
+                {
+                    var schedule = group[id];
+                    schedule.Attempts++;
+                    schedule.NotBeforeUtc = nowUtc + RetryDelay(schedule.Attempts);
+                    attempt = Math.Max(attempt, schedule.Attempts);
+
+                    if (schedule.Attempts >= MaxAttempts)
+                    {
+                        _schedules.Remove(id);
+                        givenUp.Add(id);
+                    }
+                    else
+                    {
+                        retrying++;
+                    }
+                }
+
+                if (failedIds.Count > 0)
+                    delay = RetryDelay(Math.Max(1, attempt));
+                if (!result.Succeeded)
+                    _retryAllAfterUtc = nowUtc + delay;
+            }
+
+            foreach (var change in result.Applied)
+                AchievementUnlocked?.Invoke(change.Id);
+
+            int stored = result.Applied.Count - result.AlreadyInState;
+            if (stored > 0)
+                StatusUpdated?.Invoke($"Stored {stored} achievement unlock{(stored != 1 ? "s" : "")} to Steam at {nowUtc.ToLocalTime():HH:mm:ss.f}");
+            else if (result.AlreadyInState > 0)
+                StatusUpdated?.Invoke($"{result.AlreadyInState} scheduled achievement(s) were already unlocked");
+
+            string reason = result.Failure ?? $"Steam refused {string.Join(", ", result.Rejected)}.";
+            if (retrying > 0)
+            {
+                AppLogger.LogDebug($"Scheduled unlock failed (attempt {attempt}): {reason}");
+                StatusUpdated?.Invoke(
+                    $"{retrying} scheduled unlock(s) FAILED, retrying in {delay.TotalSeconds:F0}s (attempt {attempt} of {MaxAttempts}): {reason}");
+            }
+
+            foreach (var id in givenUp)
+                ScheduleRemoved?.Invoke(id, $"Scheduled unlock of '{id}' given up after {MaxAttempts} attempts; it is still LOCKED. {reason}");
+        }
+
+        private static TimeSpan RetryDelay(int attempts)
+        {
+            var delay = TimeSpan.FromSeconds(5 * Math.Pow(2, attempts - 1));
+            return delay < MaxRetryDelay ? delay : MaxRetryDelay;
         }
 
         /// <summary>
-        /// Releases resources used by the service, stopping the timer.
+        /// Asked by the writer right before each unlock. Waiting for a running Store can take a
+        /// while, and it may have locked an achievement again that a completionist depends on, so
+        /// everything that led to this unlock is checked once more. One left out here stays scheduled
+        /// and is looked at again in the next round.
+        /// </summary>
+        private bool MayStillUnlock(string id, Schedule schedule)
+        {
+            lock (_state)
+            {
+                return CanCommit && IsStillScheduled(id, schedule) &&
+                       !(ProtectionEnabled && IsCompletionist(id) && CountAchievementsBlockingCompletionists() > 0);
+            }
+        }
+
+        private bool IsStillScheduled(string id, Schedule schedule)
+        {
+            lock (_state)
+            {
+                return _schedules.TryGetValue(id, out var current) && ReferenceEquals(current, schedule);
+            }
+        }
+
+        /// <summary>
+        /// Stops the timer. Waits briefly for a running commit, so the caller can dispose the Steam
+        /// client without a callback touching it mid-teardown.
         /// </summary>
         public void Dispose()
         {
-            if (!_disposed)
+            if (_disposed)
+                return;
+
+            // Set first so a callback that is about to start, or to begin another group, stops.
+            _disposed = true;
+
+            try
             {
-                // Set first so a callback that is about to start bails at its _disposed check.
-                _disposed = true;
-                if (_timer != null)
-                {
-                    // Wait for any in-flight callback to finish before returning, so the caller can
-                    // safely dispose the Steam client without a callback touching it mid-teardown.
-                    _timer.DisposeAndWait(TimeSpan.FromSeconds(2), nameof(AchievementTimerService));
-                }
-                AppLogger.LogDebug("AchievementTimerService disposed");
+                // Unlike Dispose, DisposeAsync completes only once a running callback has returned.
+                if (!_timer.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)))
+                    AppLogger.LogDebug("AchievementTimerService: timed out waiting for the timer callback to finish");
             }
+            catch (AggregateException ex)
+            {
+                AppLogger.LogDebug($"Error stopping the achievement timer: {ex.InnerException?.Message}");
+            }
+
+            _writer.AchievementsCommitted -= OnAchievementsCommitted;
+            AppLogger.LogDebug("AchievementTimerService disposed");
         }
     }
 }

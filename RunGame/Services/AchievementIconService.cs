@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using CommonUtilities;
 
@@ -45,7 +47,7 @@ namespace RunGame.Services
                 return null;
             }
 
-            string cacheKey = $"{achievementId}_{(isAchieved ? "achieved" : "locked")}";
+            string cacheKey = GetCacheKey(achievementId, isAchieved);
             if (_memoryCache.TryGetValue(cacheKey, out var cachedPath))
             {
                 return cachedPath;
@@ -60,6 +62,22 @@ namespace RunGame.Services
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Builds the cache file name for an icon. Achievement ids are free text, so characters
+        /// Windows does not allow in a file name are replaced; a hash of the id then keeps ids apart
+        /// that differ only in those. Ordinary ids are used as they are.
+        /// </summary>
+        internal static string GetCacheKey(string achievementId, bool isAchieved)
+        {
+            string name = string.Join('_', achievementId.Split(Path.GetInvalidFileNameChars()));
+            if (name != achievementId)
+            {
+                name += "_" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(achievementId)), 0, 4);
+            }
+
+            return $"{name}_{(isAchieved ? "achieved" : "locked")}";
         }
 
         /// <summary>

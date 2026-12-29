@@ -14,6 +14,15 @@
   <ItemGroup>
     <Compile Include="../RunGame/Services/GameStatsService.cs" Link="GameStatsService.cs" />
     <Compile Include="../RunGame/Services/AchievementCompletionDetector.cs" Link="AchievementCompletionDetector.cs" />
+    <Compile Include="../RunGame/Services/AchievementIconService.cs" Link="AchievementIconService.cs" />
+    <Compile Include="../RunGame/Services/AchievementTimerService.cs" Link="AchievementTimerService.cs" />
+    <Compile Include="../RunGame/Services/AppIdArgument.cs" Link="AppIdArgument.cs" />
+    <Compile Include="../RunGame/Services/MouseMoverService.cs" Link="MouseMoverService.cs" />
+    <Compile Include="../RunGame/Services/StagedEdits.cs" Link="StagedEdits.cs" />
+    <Compile Include="../RunGame/Services/StatsBatchWriter.cs" Link="StatsBatchWriter.cs" />
+    <Compile Include="../RunGame/Services/StatusText.cs" Link="StatusText.cs" />
+    <Compile Include="../RunGame/Services/StorePlan.cs" Link="StorePlan.cs" />
+    <Compile Include="../RunGame/Services/TimerPlanner.cs" Link="TimerPlanner.cs" />
     <Compile Include="../RunGame/Models/StatInfo.cs" Link="StatInfo.cs" />
     <Compile Include="../RunGame/Models/StatValidationResult.cs" Link="StatValidationResult.cs" />
     <Compile Include="../RunGame/Models/AchievementDefinition.cs" Link="AchievementDefinition.cs" />

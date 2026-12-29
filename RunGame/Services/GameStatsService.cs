@@ -29,6 +29,7 @@ namespace RunGame.Services
         private readonly ISteamUserStats _steamClient;
         private readonly long _gameId;
         private readonly string? _steamInstallPath;
+        private readonly bool _simulateWrites;
         // Parse scratch space. Only LoadUserGameStatsSchema and its parse helpers touch these,
         // and only on the UI thread.
         private readonly List<AchievementDefinition> _achievementStaging = new();
@@ -70,11 +71,17 @@ namespace RunGame.Services
         /// <param name="steamClient">The Steam client interface for accessing UserStats API.</param>
         /// <param name="gameId">The Steam AppID of the game.</param>
         /// <param name="steamInstallPath">Steam's folder, or null to look it up in the registry.</param>
-        public GameStatsService(ISteamUserStats steamClient, long gameId, string? steamInstallPath = null)
+        /// <param name="simulateWrites">
+        /// True to log writes and report success without calling Steam, false to call the client. Null
+        /// simulates in Debug builds only; tests pass false to exercise the real path with a fake client.
+        /// </param>
+        public GameStatsService(
+            ISteamUserStats steamClient, long gameId, string? steamInstallPath = null, bool? simulateWrites = null)
         {
             _steamClient = steamClient;
             _gameId = gameId;
             _steamInstallPath = steamInstallPath;
+            _simulateWrites = simulateWrites ?? AppLogger.IsDebugMode;
             _steamClient.RegisterUserStatsCallback(OnUserStatsReceived);
             _steamClient.RegisterUserStatsStoredCallback(OnUserStatsStored);
         }
@@ -583,6 +590,35 @@ namespace RunGame.Services
         }
 
         /// <summary>
+        /// Reads whether Steam currently holds an achievement as unlocked.
+        /// </summary>
+        /// <returns>False if the state could not be read.</returns>
+        public bool TryGetAchievementState(string id, out bool achieved) =>
+            _steamClient.GetAchievementAndUnlockTime(id, out achieved, out _);
+
+        /// <summary>
+        /// Checks that Steam still holds the value a statistic was loaded with.
+        /// </summary>
+        /// <returns>False if the value differs or could not be read.</returns>
+        public bool IsOriginalValueCurrent(StatInfo stat) => stat switch
+        {
+            IntStatInfo intStat => _steamClient.GetStatValue(intStat.Id, out int value) && value == intStat.OriginalValue,
+            FloatStatInfo floatStat => _steamClient.GetStatValue(floatStat.Id, out float value) && value.Equals(floatStat.OriginalValue),
+            _ => false
+        };
+
+        /// <summary>
+        /// Checks that Steam holds a value other than the edited one.
+        /// </summary>
+        /// <returns>False if Steam holds the edited value or the value could not be read.</returns>
+        public bool HasOtherValue(StatInfo stat) => stat switch
+        {
+            IntStatInfo intStat => _steamClient.GetStatValue(intStat.Id, out int value) && value != intStat.IntValue,
+            FloatStatInfo floatStat => _steamClient.GetStatValue(floatStat.Id, out float value) && !value.Equals(floatStat.FloatValue),
+            _ => false
+        };
+
+        /// <summary>
         /// Sets an achievement to achieved or locked state.
         /// Protected achievements (permission & 3 != 0) cannot be modified.
         /// Debug builds log the operation without writing to Steam.
@@ -610,7 +646,7 @@ namespace RunGame.Services
                 }
             }
 
-            if (AppLogger.IsDebugMode)
+            if (_simulateWrites)
             {
                 AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetAchievement: {id} = {achieved} (not actually written to Steam)");
 
@@ -685,7 +721,7 @@ namespace RunGame.Services
                     // This handles cases where multiple achievements use the same stat with different values
                     AppLogger.LogDebug($"Setting stat {statId} to {requiredValue} for achievement {achievementId} (current: {currentValue})");
                     
-                    if (AppLogger.IsDebugMode)
+                    if (_simulateWrites)
                     {
                         AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatValue: {statId} = {requiredValue} (not actually written to Steam)");
                     }
@@ -749,7 +785,7 @@ namespace RunGame.Services
                         {
                             AppLogger.LogDebug($"Auto-triggering achievement {achievementId} due to stat {statId} = {newValue} (requires {requiredValue})");
                             
-                            if (AppLogger.IsDebugMode)
+                            if (_simulateWrites)
                             {
                                 AppLogger.LogDebug($"[DEBUG FAKE WRITE] Auto SetAchievement: {achievementId} = True (not actually written to Steam)");
                             }
@@ -905,7 +941,7 @@ namespace RunGame.Services
 
         private bool WriteStatValue(string id, int value)
         {
-            if (AppLogger.IsDebugMode)
+            if (_simulateWrites)
             {
                 AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatValue: {id} = {value} (not actually written to Steam)");
                 return true; // Always return success in debug mode
@@ -918,7 +954,7 @@ namespace RunGame.Services
 
         private bool WriteStatValue(string id, float value)
         {
-            if (AppLogger.IsDebugMode)
+            if (_simulateWrites)
             {
                 AppLogger.LogDebug($"[DEBUG FAKE WRITE] SetStatValue: {id} = {value} (not actually written to Steam)");
                 return true; // Always return success in debug mode
@@ -943,7 +979,7 @@ namespace RunGame.Services
         /// </remarks>
         public bool StoreStats()
         {
-            if (AppLogger.IsDebugMode)
+            if (_simulateWrites)
             {
                 AppLogger.LogDebug("[DEBUG FAKE WRITE] StoreStats: All changes committed to fake cache (not actually written to Steam)");
                 return true; // Always return success in debug mode

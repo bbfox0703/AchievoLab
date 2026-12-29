@@ -8,7 +8,6 @@ namespace RunGame.Models
     {
         private bool _isAchieved;
         private bool _desiredAchieved;
-        private int _counter = -1;
 
         public string Id { get; set; } = string.Empty;
         public string Name { get; set; } = string.Empty;
@@ -66,7 +65,21 @@ namespace RunGame.Models
         /// </summary>
         public void ResetStaging() => DesiredAchieved = IsAchieved;
 
-        public DateTime? UnlockTime { get; set; }
+        private DateTime? _unlockTime;
+
+        public DateTime? UnlockTime
+        {
+            get => _unlockTime;
+            set
+            {
+                if (_unlockTime != value)
+                {
+                    _unlockTime = value;
+                    OnPropertyChanged(nameof(UnlockTime));
+                }
+            }
+        }
+
         public string IconNormal { get; set; } = string.Empty;
         public string IconLocked { get; set; } = string.Empty;
         public int Permission { get; set; }
@@ -112,19 +125,6 @@ namespace RunGame.Models
                     // Dispose AFTER raising PropertyChanged so any binding has switched
                     // its source to the new bitmap before we release the old one.
                     previous?.Dispose();
-                }
-            }
-        }
-
-        public int Counter
-        {
-            get => _counter;
-            set
-            {
-                if (_counter != value)
-                {
-                    _counter = value;
-                    OnPropertyChanged(nameof(Counter));
                 }
             }
         }

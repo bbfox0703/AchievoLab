@@ -11,9 +11,8 @@ namespace RunGame.Services
         [return: MarshalAs(UnmanagedType.Bool)]
         private static partial bool GetCursorPos(out POINT lpPoint);
 
-        [LibraryImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool SetCursorPos(int x, int y);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        private static unsafe partial uint SendInput(uint count, INPUT* inputs, int size);
 
         [LibraryImport("user32.dll")]
         private static partial IntPtr GetForegroundWindow();
@@ -27,6 +26,32 @@ namespace RunGame.Services
             public int X;
             public int Y;
         }
+
+        private const uint INPUT_MOUSE = 0;
+        private const uint MOUSEEVENTF_MOVE = 0x0001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MOUSEINPUT
+        {
+            public int Dx;
+            public int Dy;
+            public uint MouseData;
+            public uint Flags;
+            public uint Time;
+            public nuint ExtraInfo;
+        }
+
+        // The native struct holds a union here; MOUSEINPUT is its largest member, so size and
+        // offsets match.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint Type;
+            public MOUSEINPUT Mouse;
+        }
+
+        /// <summary>Size passed to SendInput, which refuses the call when it is wrong.</summary>
+        internal static unsafe int InputSize => sizeof(INPUT);
 
         private readonly System.Threading.Timer _timer;
         private bool _isEnabled;
@@ -103,18 +128,24 @@ namespace RunGame.Services
                 int moveDistance = 5;
                 int direction = _moveRight ? 1 : -1;
 
-                // Move gradually to avoid detection
+                // SendInput rather than SetCursorPos: only injected input counts as user activity
+                // for Windows' idle detection.
                 for (int i = 1; i <= moveDistance; i++)
                 {
-                    SetCursorPos(currentPos.X + direction * i, currentPos.Y);
+                    if (!SendRelativeMove(direction))
+                    {
+                        AppLogger.LogDebug($"SendInput was refused (error {Marshal.GetLastPInvokeError()})");
+                        break;
+                    }
                     Thread.Sleep(15);
                 }
 
                 // Toggle direction for next call
                 _moveRight = !_moveRight;
 
-                // Update last known position
-                _lastMousePos = new POINT { X = currentPos.X + direction * moveDistance, Y = currentPos.Y };
+                // Pointer speed settings and screen edges decide where the cursor really ends up. A
+                // guess would look like a move by the user next time and skip that nudge.
+                GetCursorPos(out _lastMousePos);
 
                 AppLogger.LogDebug($"Auto-moved mouse: {currentPos.X},{currentPos.Y} -> {_lastMousePos.X},{_lastMousePos.Y}");
             }
@@ -122,6 +153,12 @@ namespace RunGame.Services
             {
                 AppLogger.LogDebug($"Error in MoveMouse: {ex.Message}");
             }
+        }
+
+        private static unsafe bool SendRelativeMove(int dx)
+        {
+            var input = new INPUT { Type = INPUT_MOUSE, Mouse = new MOUSEINPUT { Dx = dx, Flags = MOUSEEVENTF_MOVE } };
+            return SendInput(1, &input, InputSize) == 1;
         }
 
         public void Dispose()
