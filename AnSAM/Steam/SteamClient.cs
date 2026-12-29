@@ -20,12 +20,17 @@ namespace AnSAM.Steam
         private readonly IntPtr _apps001;
         private readonly int _pipe;
         private readonly int _user;
+        private readonly bool _initialized;
+
+        // Held for every native call and when _disposed is set, so no call can run on a
+        // user or pipe that Dispose has released: the ownership scan outlives the window.
+        private readonly object _nativeLock = new();
+        private readonly object _pumpLock = new();
+        private volatile bool _disposed;
 
         // Delegates retrieved from the ISteamClient018 vtable.
         private readonly CreateSteamPipeDelegate? _createSteamPipe;
         private readonly ConnectToGlobalUserDelegate? _connectToGlobalUser;
-        private CreateLocalUserDelegate? _createLocalUser;
-        private SetLocalIPBindingDelegate? _setLocalIPBinding;
         private readonly GetISteamAppsDelegate? _getISteamApps;
         private readonly ReleaseUserDelegate? _releaseUser;
         private readonly ReleaseSteamPipeDelegate? _releaseSteamPipe;
@@ -43,9 +48,9 @@ namespace AnSAM.Steam
         }
 
         /// <summary>
-        /// Indicates whether the Steam API was successfully initialized.
+        /// Indicates whether the Steam API was successfully initialized and is still usable.
         /// </summary>
-        public bool Initialized { get; }
+        public bool Initialized => _initialized && !_disposed;
 
         /// <summary>
         /// Initializes the Steam API and starts the callback pump.
@@ -71,9 +76,7 @@ namespace AnSAM.Steam
                     _createSteamPipe = Marshal.GetDelegateForFunctionPointer<CreateSteamPipeDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 0));
                     _releaseSteamPipe = Marshal.GetDelegateForFunctionPointer<ReleaseSteamPipeDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 1));
                     _connectToGlobalUser = Marshal.GetDelegateForFunctionPointer<ConnectToGlobalUserDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 2));
-                    _createLocalUser = Marshal.GetDelegateForFunctionPointer<CreateLocalUserDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 3));
                     _releaseUser = Marshal.GetDelegateForFunctionPointer<ReleaseUserDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 4));
-                    _setLocalIPBinding = Marshal.GetDelegateForFunctionPointer<SetLocalIPBindingDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 7));
                     _getISteamApps = Marshal.GetDelegateForFunctionPointer<GetISteamAppsDelegate>(Marshal.ReadIntPtr(vtable + IntPtr.Size * 15));
 
                     if (_createSteamPipe != null && _connectToGlobalUser != null && _getISteamApps != null)
@@ -112,13 +115,13 @@ namespace AnSAM.Steam
                                         _getAppData = Marshal.GetDelegateForFunctionPointer<GetAppDataDelegate>(Marshal.ReadIntPtr(apps1VTable));
                                     }
                                 }
-                                Initialized = _apps008 != IntPtr.Zero && _isSubscribedApp != null;
+                                _initialized = _apps008 != IntPtr.Zero && _isSubscribedApp != null;
                             }
                         }
                     }
                 }
 
-                if (Initialized)
+                if (_initialized)
                 {
                     _callbackTimer = new Timer(_ => PumpCallbacks(), null, 0, 100);
                     AppLogger.LogDebug("SteamClient initialized successfully");
@@ -130,7 +133,7 @@ namespace AnSAM.Steam
             }
             catch (Exception ex)
             {
-                Initialized = false;
+                _initialized = false;
                 AppLogger.LogDebug($"SteamClient init threw: {ex}");
             }
         }
@@ -155,7 +158,15 @@ namespace AnSAM.Steam
 #endif
                 return false;
             }
-            bool result = _isSubscribedApp(_apps008, id);
+            bool result;
+            lock (_nativeLock)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                result = _isSubscribedApp(_apps008, id);
+            }
 #if DEBUG
             if (result && _loggedSubscriptions < 20)
             {
@@ -194,7 +205,15 @@ namespace AnSAM.Steam
                 var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
                 try
                 {
-                    int len = _getAppData(_apps001, id, key, handle.AddrOfPinnedObject(), bufferSize);
+                    int len;
+                    lock (_nativeLock)
+                    {
+                        if (_disposed)
+                        {
+                            return null;
+                        }
+                        len = _getAppData(_apps001, id, key, handle.AddrOfPinnedObject(), bufferSize);
+                    }
                     if (len <= 0)
                     {
                         return null;
@@ -227,63 +246,33 @@ namespace AnSAM.Steam
             }
         }
 
-
-        /// <summary>
-        /// Creates a local Steam user for the given account type.
-        /// </summary>
-        public int CreateLocalUser(ref int pipe, AccountType type)
-        {
-            if (!Initialized)
-            {
-#if DEBUG
-                AppLogger.LogDebug($"CreateLocalUser({type}) called before Steam initialization");
-#endif
-                return 0;
-            }
-
-            if (_createLocalUser == null)
-            {
-#if DEBUG
-                AppLogger.LogDebug("CreateLocalUser delegate missing");
-#endif
-                return 0;
-            }
-
-            return _createLocalUser(_client, ref pipe, type);
-        }
-
-        /// <summary>
-        /// Sets the local IP binding for the Steam client.
-        /// </summary>
-        public void SetLocalIPBinding(uint host, ushort port)
-        {
-            if (!Initialized)
-            {
-#if DEBUG
-                AppLogger.LogDebug($"SetLocalIPBinding({host}, {port}) called before Steam initialization");
-#endif
-                return;
-            }
-
-            if (_setLocalIPBinding == null)
-            {
-#if DEBUG
-                AppLogger.LogDebug("SetLocalIPBinding delegate missing");
-#endif
-                return;
-            }
-
-            _setLocalIPBinding(_client, host, port);
-        }
-
         /// <summary>
         /// Consumes pending Steam callbacks to keep the client responsive.
         /// </summary>
         private void PumpCallbacks()
         {
-            while (Steam_BGetCallback(_pipe, out var msg, out _))
+            // Timer ticks can overlap, and a second pump would free the message the first one is
+            // still handling. Skip the tick instead of queueing another thread behind it.
+            if (!Monitor.TryEnter(_pumpLock))
             {
-                Steam_FreeLastCallback(_pipe);
+                return;
+            }
+
+            try
+            {
+                while (!_disposed && Steam_BGetCallback(_pipe, out _, out _))
+                {
+                    Steam_FreeLastCallback(_pipe);
+                }
+            }
+            catch (Exception ex)
+            {
+                // An exception escaping a Timer callback ends the process.
+                AppLogger.LogDebug($"Error in PumpCallbacks: {ex.Message}");
+            }
+            finally
+            {
+                Monitor.Exit(_pumpLock);
             }
         }
 
@@ -292,6 +281,16 @@ namespace AnSAM.Steam
         /// </summary>
         public void Dispose()
         {
+            // Waits for a native call in progress and stops new ones, before anything is released.
+            lock (_nativeLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+            }
+
             // Stop the callback pump before releasing the handles it uses.
             if (_callbackTimer != null)
             {
@@ -314,9 +313,6 @@ namespace AnSAM.Steam
                     AppLogger.LogDebug($"Error releasing Steam resources: {ex.Message}");
                 }
             }
-
-            _createLocalUser = null;
-            _setLocalIPBinding = null;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -338,12 +334,6 @@ namespace AnSAM.Steam
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate int ConnectToGlobalUserDelegate(IntPtr self, int pipe);
 
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-        private delegate int CreateLocalUserDelegate(IntPtr self, ref int pipe, AccountType type);
-
-        [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-        private delegate void SetLocalIPBindingDelegate(IntPtr self, uint host, ushort port);
-
         [UnmanagedFunctionPointer(CallingConvention.ThisCall, CharSet = CharSet.Ansi)]
         private delegate IntPtr GetISteamAppsDelegate(IntPtr self, int user, int pipe, string version);
 
@@ -353,14 +343,16 @@ namespace AnSAM.Steam
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
         private delegate void ReleaseSteamPipeDelegate(IntPtr self, int pipe);
 
+        // C++ bool is one byte: the rest of the return register is undefined, so marshalling these
+        // as a 4-byte BOOL can read false as true.
         [LibraryImport("steamclient64", EntryPoint = "Steam_BGetCallback")]
         [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        [return: MarshalAs(UnmanagedType.Bool)]
+        [return: MarshalAs(UnmanagedType.I1)]
         private static partial bool Steam_BGetCallback(int pipe, out CallbackMsg message, out int call);
 
         [LibraryImport("steamclient64", EntryPoint = "Steam_FreeLastCallback")]
         [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        [return: MarshalAs(UnmanagedType.Bool)]
+        [return: MarshalAs(UnmanagedType.I1)]
         private static partial bool Steam_FreeLastCallback(int pipe);
 
         [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
@@ -374,19 +366,4 @@ namespace AnSAM.Steam
                                                 IntPtr value,
                                                 int valueBufferSize);
     }
-
-    public enum AccountType : int
-    {
-        Invalid = 0,
-        Individual = 1,
-        Multiset = 2,
-        GameServer = 3,
-        AnonGameServer = 4,
-        Pending = 5,
-        ContentServer = 6,
-        Clan = 7,
-        Chat = 8,
-        P2PSuperSeeder = 9,
-    }
 }
-

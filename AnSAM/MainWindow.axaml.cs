@@ -13,7 +13,6 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Xml.Linq;
 using CommonUtilities;
 
 namespace AnSAM
@@ -25,8 +24,7 @@ namespace AnSAM
         private readonly SteamClient _steamClient;
         private readonly SharedImageService _imageService;
         private string _currentLanguage = "english";
-        private CancellationTokenSource? _languageSwitchCts;
-        private readonly SemaphoreSlim _languageSwitchLock = new(1, 1);
+        private readonly LanguageSwitchQueue _languageSwitches = new();
         private CancellationTokenSource _sequentialLoadCts = new();
 
         private enum ProgressContext
@@ -233,32 +231,19 @@ namespace AnSAM
                     return;
                 }
 
-                input = input.Trim();
-                if (!uint.TryParse(input, out var appId) || appId == 0)
+                if (!AppIdLaunch.TryParseAppId(input, out var appId))
                 {
                     StatusText.Text = "Invalid App ID format";
                     return;
                 }
 
                 var baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AchievoLab");
-                bool isOwned = GameCacheService.TryAddUserGame(baseDir, _steamClient, (int)appId);
+                StatusText.Text = $"Checking App ID {appId}...";
+                var saved = await Task.Run(() => GameCacheService.TryAddUserGame(baseDir, _steamClient, appId));
 
-                if (!isOwned && _steamClient.Initialized)
-                {
-                    StatusText.Text = $"Warning: You don't own App ID {appId}. Launching anyway...";
-                }
-                else if (isOwned)
-                {
-                    StatusText.Text = $"App ID {appId} verified and saved to usergames.xml";
-                }
-
-                var tempGame = new GameItem($"App {appId}", (int)appId);
-                tempGame.IconUri = ImageLoadingHelper.GetNoIconPath();
-                StartAchievementManager(tempGame);
-
-                StatusText.Text = isOwned
-                    ? $"Launched App ID {appId} (saved to cache)"
-                    : $"Launched App ID {appId} (not verified)";
+                var launched = StartAchievementManager(new GameItem($"App {appId}", appId));
+                StatusText.Text = AppIdLaunch.DescribeResult(
+                    appId, launched ? null : DescribeManagerFailure(), saved, _steamClient.Initialized);
             }
             catch (Exception ex)
             {
@@ -272,80 +257,61 @@ namespace AnSAM
             if (!_languageInitialized)
                 return;
 
-            if (LanguageComboBox.SelectedItem is string lang)
+            try
             {
-                if (lang == _currentLanguage)
+                await _languageSwitches.RunAsync(
+                    () => LanguageComboBox.SelectedItem as string,
+                    () => _currentLanguage,
+                    SwitchLanguageAsync);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogDebug($"LanguageComboBox_SelectionChanged unexpected error: {ex}");
+            }
+        }
+
+        private async Task SwitchLanguageAsync(string lang)
+        {
+            AppLogger.LogDebug($"Language changed from {_currentLanguage} to {lang}");
+
+            try
+            {
+                SteamLanguageResolver.OverrideLanguage = lang;
+                await _imageService.SetLanguage(lang);
+
+                if (lang != "english")
                 {
-                    AppLogger.LogDebug($"Language not changed, staying with: {lang}");
-                    return;
+                    ApplyLocalizedTitles(await LocalizedTitleLoader.LoadAsync(SteamGamesXmlPath));
                 }
 
-                AppLogger.LogDebug($"Language changed from {_currentLanguage} to {lang}");
+                UpdateAllGameTitles(lang);
+                _settingsService.TrySetString("Language", lang);
+                await Task.Delay(200);
 
-                bool lockAcquired = false;
-                try
+                await RefreshImagesForLanguageSwitch(lang);
+
+                StatusText.Text = lang == "english"
+                    ? $"Switched to English - displaying original titles"
+                    : $"Switched to {lang} - using localized titles where available";
+            }
+            catch (Exception ex)
+            {
+                StatusProgress.IsIndeterminate = false;
+                ClearProgress(ProgressContext.LanguageSwitch);
+                StatusText.Text = "Language switch failed";
+                AppLogger.LogDebug($"Language switch error: {ex}");
+
+                // Return to the language still in effect. Otherwise the selector would show the failed
+                // one, and picking that again raises no event. A newer selection is left alone.
+                SteamLanguageResolver.OverrideLanguage = _currentLanguage;
+                if (LanguageComboBox.SelectedItem as string == lang)
                 {
-                    await _languageSwitchLock.WaitAsync();
-                    lockAcquired = true;
-                    _languageSwitchCts?.Dispose();
-                    var cts = new CancellationTokenSource();
-                    _languageSwitchCts = cts;
-
-                    try
-                    {
-                        SteamLanguageResolver.OverrideLanguage = lang;
-                        await _imageService.SetLanguage(lang);
-                        _settingsService.TrySetString("Language", lang);
-
-                        // Scroll to top
-                        GamesScrollViewer.Offset = new Vector(0, 0);
-                        await Task.Delay(100);
-
-                        if (lang != "english")
-                        {
-                            LoadLocalizedTitlesFromXml();
-                        }
-
-                        UpdateAllGameTitles(lang);
-                        await Task.Delay(200);
-
-                        await RefreshImagesForLanguageSwitch(lang);
-
-                        StatusText.Text = lang == "english"
-                            ? $"Switched to English - displaying original titles"
-                            : $"Switched to {lang} - using localized titles where available";
-                    }
-                    catch (Exception ex)
-                    {
-                        StatusProgress.IsIndeterminate = false;
-                        ClearProgress(ProgressContext.LanguageSwitch);
-                        StatusText.Text = "Language switch failed";
-                        AppLogger.LogDebug($"Language switch error: {ex}");
-
-                        await ShowMessageDialog("Language switch failed", "Unable to switch language. Please try again.");
-                        StatusText.Text = "Ready";
-                    }
+                    LanguageComboBox.SelectedItem = _currentLanguage;
                 }
-                catch (ObjectDisposedException)
-                {
-                    AppLogger.LogDebug("Language switch lock disposed during operation");
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.LogDebug($"LanguageComboBox_SelectionChanged unexpected error: {ex}");
-                }
-                finally
-                {
-                    if (lockAcquired)
-                    {
-                        try
-                        {
-                            _languageSwitchLock.Release();
-                            AppLogger.LogDebug($"Language switch lock released for {lang}");
-                        }
-                        catch (ObjectDisposedException) { }
-                    }
-                }
+                await _imageService.SetLanguage(_currentLanguage);
+
+                await ShowMessageDialog("Language switch failed", "Unable to switch language. Please try again.");
+                StatusText.Text = "Ready";
             }
         }
 
@@ -386,10 +352,23 @@ namespace AnSAM
         {
             if (_autoLoaded) return;
             _autoLoaded = true;
+            _ = Task.Run(CleanupOldImageFailures);
             Dispatcher.UIThread.Post(async () =>
             {
                 await RefreshAsync();
             });
+        }
+
+        private static void CleanupOldImageFailures()
+        {
+            try
+            {
+                new ImageFailureTrackingService().CleanupOldRecords();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.LogDebug($"Error cleaning up old image failure records: {ex.Message}");
+            }
         }
 
         private void OnWindowKeyDown(object? sender, KeyEventArgs e)
@@ -470,7 +449,6 @@ namespace AnSAM
             KeyDown -= OnWindowKeyDown;
 
             _imageService.Dispose();
-            _languageSwitchCts?.Dispose();
             _sequentialLoadCts.Dispose();
         }
 
@@ -515,7 +493,11 @@ namespace AnSAM
             }
         }
 
-        private void StartAchievementManager(GameItem game)
+        private static string DescribeManagerFailure() => GameLauncher.IsManagerAvailable
+            ? "Failed to start the achievement manager"
+            : "Achievement manager not found";
+
+        private bool StartAchievementManager(GameItem game)
         {
             StatusText.Text = $"Launching achievement manager for {game.Title}...";
             StatusProgress.IsIndeterminate = true;
@@ -528,9 +510,10 @@ namespace AnSAM
                 }
             }
 
-            GameLauncher.LaunchAchievementManager(game);
+            bool launched = GameLauncher.LaunchAchievementManager(game);
             StatusProgress.IsIndeterminate = false;
-            StatusText.Text = "Ready";
+            StatusText.Text = launched ? "Ready" : DescribeManagerFailure();
+            return launched;
         }
 
         private void StartGame(GameItem game)
@@ -546,9 +529,9 @@ namespace AnSAM
                 }
             }
 
-            GameLauncher.Launch(game);
+            bool launched = GameLauncher.Launch(game);
             StatusProgress.IsIndeterminate = false;
-            StatusText.Text = "Ready";
+            StatusText.Text = launched ? "Ready" : $"Failed to launch {game.Title}";
         }
 
         // A banner, not StatusText: image loading overwrites the status line within seconds.
@@ -572,7 +555,10 @@ namespace AnSAM
                 // actually yields, so the per-app ownership scan (one Steam call per owned game,
                 // thousands of them) would run inline and freeze the UI thread.
                 var apps = await Task.Run(() => GameCacheService.RefreshAsync(baseDir, _steamClient, http));
-                var (allGames, filteredGames) = await BuildGameListAsync(apps, null);
+                var allGames = await BuildGameListAsync(apps);
+
+                // Loaded even for English: the user can switch language while this is still running.
+                var localizedTitles = await LocalizedTitleLoader.LoadAsync(SteamGamesXmlPath);
 
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
@@ -581,18 +567,13 @@ namespace AnSAM
                         _allGames.Clear();
                         _allGames.AddRange(allGames);
 
-                        if (_currentLanguage != "english")
-                        {
-                            LoadLocalizedTitlesFromXml();
-                        }
-
+                        ApplyLocalizedTitles(localizedTitles);
                         UpdateAllGameTitles(_currentLanguage);
 
+                        // Fill the grid from the list sorted by displayed title, and apply a search
+                        // typed while the list was loading.
                         Games.Clear();
-                        foreach (var game in filteredGames)
-                        {
-                            Games.Add(game);
-                        }
+                        FilterGames(SearchBox.Text?.Trim());
 
                         StatusText.Text = _steamClient.Initialized
                             ? $"Loaded {_allGames.Count} games (Language: {_currentLanguage})"
@@ -630,32 +611,9 @@ namespace AnSAM
             }
         }
 
-        private Task<(List<GameItem> allGames, List<GameItem> filteredGames)> BuildGameListAsync(IEnumerable<SteamAppData> apps, string? keyword)
+        private static Task<List<GameItem>> BuildGameListAsync(IEnumerable<SteamAppData> apps)
         {
-            return Task.Run(() =>
-            {
-                var allGames = new List<GameItem>();
-                foreach (var app in apps)
-                {
-                    allGames.Add(GameItem.FromSteamApp(app));
-                }
-
-                allGames.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase));
-
-                List<GameItem> filtered;
-                if (string.IsNullOrEmpty(keyword))
-                {
-                    filtered = new List<GameItem>(allGames);
-                }
-                else
-                {
-                    filtered = allGames
-                        .Where(g => g.Title.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-                }
-
-                return (allGames, filtered);
-            });
+            return Task.Run(() => apps.Select(GameItem.FromSteamApp).ToList());
         }
 
         private void SearchBox_TextChanged(object? sender, TextChangedEventArgs e)
@@ -781,7 +739,6 @@ namespace AnSAM
 
                 var ct = _sequentialLoadCts.Token;
                 var currentLanguage = _currentLanguage;
-                bool isEnglish = string.Equals(currentLanguage, "english", StringComparison.OrdinalIgnoreCase);
 
 #if DEBUG
                 AppLogger.LogDebug($"StartSequentialImageLoading: THREE-PHASE loading for {_allGames.Count} games in {currentLanguage}");
@@ -790,8 +747,8 @@ namespace AnSAM
                 Dispatcher.UIThread.Post(() => StatusText.Text = "Loading cached images...");
 
                 // PHASE 1: Instant load of cached images
-                var gamesNeedingEnglish = new List<GameItem>();
-                var gamesNeedingTarget = new List<GameItem>();
+                var gamesMissingCover = new List<GameItem>();
+                var gamesShowingEnglish = new List<GameItem>();
                 const int phase1BatchSize = 50;
                 int totalGames = _allGames.Count;
                 var noIconPath = ImageLoadingHelper.GetNoIconPath();
@@ -811,31 +768,24 @@ namespace AnSAM
                             var game = _allGames[i + j];
                             if (game.IconUri == noIconPath || ImageLoadingHelper.IsNoIcon(game.IconUri))
                             {
-                                string? cachedPath = _imageService.TryGetCachedPath(game.ID, currentLanguage, checkEnglishFallback: false);
+                                var plan = CoverLoadPlan.Create(currentLanguage, language =>
+                                {
+                                    var path = _imageService.TryGetCachedPath(game.ID, language, checkEnglishFallback: false);
+                                    return File.Exists(path) ? path : null;
+                                });
 
-                                if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
+                                if (plan.CachedPath is { } cachedPath)
                                 {
-                                    var path = cachedPath;
-                                    Dispatcher.UIThread.Post(() => game.IconUri = path);
+                                    Dispatcher.UIThread.Post(() => game.IconUri = cachedPath);
                                 }
-                                else if (!isEnglish)
-                                {
-                                    cachedPath = _imageService.TryGetCachedPath(game.ID, "english", checkEnglishFallback: false);
 
-                                    if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
-                                    {
-                                        var path = cachedPath;
-                                        Dispatcher.UIThread.Post(() => game.IconUri = path);
-                                        gamesNeedingTarget.Add(game);
-                                    }
-                                    else
-                                    {
-                                        gamesNeedingEnglish.Add(game);
-                                    }
-                                }
-                                else
+                                if (plan.Pass == CoverPass.LoadMissing)
                                 {
-                                    gamesNeedingEnglish.Add(game);
+                                    gamesMissingCover.Add(game);
+                                }
+                                else if (plan.Pass == CoverPass.ReplaceEnglish)
+                                {
+                                    gamesShowingEnglish.Add(game);
                                 }
                             }
                         }
@@ -856,28 +806,32 @@ namespace AnSAM
                 UpdateProgress(progressContext, 33.0, $"{totalGames}/{totalGames}");
 
 #if DEBUG
-                AppLogger.LogDebug($"Phase 1 complete. Need English: {gamesNeedingEnglish.Count}, Need target: {gamesNeedingTarget.Count}");
+                AppLogger.LogDebug($"Phase 1 complete. No cover: {gamesMissingCover.Count}, English cover: {gamesShowingEnglish.Count}");
 #endif
 
-                Dispatcher.UIThread.Post(() => StatusText.Text = "Downloading English fallbacks...");
+                if (gamesMissingCover.Count > 0)
+                {
+                    Dispatcher.UIThread.Post(() => StatusText.Text = $"Downloading missing {currentLanguage} covers...");
+                }
 
-                // PHASE 2: Download English fallback
+                // PHASE 2: Games without any cover. Loads the target language, and SharedImageService
+                // falls back to English itself, so these games need no further pass.
                 const int phase2BatchSize = 5;
 
-                for (int i = 0; i < gamesNeedingEnglish.Count; i += phase2BatchSize)
+                for (int i = 0; i < gamesMissingCover.Count; i += phase2BatchSize)
                 {
                     try
                     {
                         if (ct.IsCancellationRequested || _currentLanguage != currentLanguage)
                             break;
 
-                        double phase2Progress = 33.0 + (i * 33.0) / Math.Max(1, gamesNeedingEnglish.Count);
-                        UpdateProgress(progressContext, phase2Progress, $"{i}/{gamesNeedingEnglish.Count}");
+                        double phase2Progress = 33.0 + (i * 33.0) / Math.Max(1, gamesMissingCover.Count);
+                        UpdateProgress(progressContext, phase2Progress, $"{i}/{gamesMissingCover.Count}");
 
                         var phase2Tasks = new List<Task>();
-                        for (int j = 0; j < phase2BatchSize && (i + j) < gamesNeedingEnglish.Count; j++)
+                        for (int j = 0; j < phase2BatchSize && (i + j) < gamesMissingCover.Count; j++)
                         {
-                            var game = gamesNeedingEnglish[i + j];
+                            var game = gamesMissingCover[i + j];
                             var tcs = new TaskCompletionSource<bool>();
                             Dispatcher.UIThread.Post(async () =>
                             {
@@ -889,11 +843,6 @@ namespace AnSAM
                                 catch (Exception ex) { tcs.TrySetException(ex); }
                             });
                             phase2Tasks.Add(tcs.Task);
-
-                            if (!isEnglish)
-                            {
-                                gamesNeedingTarget.Add(game);
-                            }
                         }
 
                         if (phase2Tasks.Count > 0)
@@ -914,29 +863,29 @@ namespace AnSAM
 #endif
                 }
 
-                UpdateProgress(progressContext, 66.0, $"{gamesNeedingEnglish.Count}/{gamesNeedingEnglish.Count}");
+                UpdateProgress(progressContext, 66.0, $"{gamesMissingCover.Count}/{gamesMissingCover.Count}");
 
-                // PHASE 3: Download target language
-                if (!isEnglish)
+                // PHASE 3: Games showing a cached English cover until the target language is available
+                if (gamesShowingEnglish.Count > 0)
                 {
-                    Dispatcher.UIThread.Post(() => StatusText.Text = $"Downloading {currentLanguage} images...");
+                    Dispatcher.UIThread.Post(() => StatusText.Text = $"Replacing English covers with {currentLanguage}...");
 
                     const int phase3BatchSize = 3;
 
-                    for (int i = 0; i < gamesNeedingTarget.Count; i += phase3BatchSize)
+                    for (int i = 0; i < gamesShowingEnglish.Count; i += phase3BatchSize)
                     {
                         try
                         {
                             if (ct.IsCancellationRequested || _currentLanguage != currentLanguage)
                                 break;
 
-                            double phase3Progress = 66.0 + (i * 34.0) / Math.Max(1, gamesNeedingTarget.Count);
-                            UpdateProgress(progressContext, phase3Progress, $"{i}/{gamesNeedingTarget.Count}");
+                            double phase3Progress = 66.0 + (i * 34.0) / Math.Max(1, gamesShowingEnglish.Count);
+                            UpdateProgress(progressContext, phase3Progress, $"{i}/{gamesShowingEnglish.Count}");
 
                             var phase3Tasks = new List<Task>();
-                            for (int j = 0; j < phase3BatchSize && (i + j) < gamesNeedingTarget.Count; j++)
+                            for (int j = 0; j < phase3BatchSize && (i + j) < gamesShowingEnglish.Count; j++)
                             {
-                                var game = gamesNeedingTarget[i + j];
+                                var game = gamesShowingEnglish[i + j];
                                 var tcs = new TaskCompletionSource<bool>();
                                 Dispatcher.UIThread.Post(async () =>
                                 {
@@ -988,80 +937,30 @@ namespace AnSAM
             await CleanSlateLanguageSwitcher.SwitchLanguageAsync(
                 GamesView,
                 Games,
-                newLanguage
+                newLanguage,
+                _allGames
             );
 
             StartSequentialImageLoading(ProgressContext.LanguageSwitch);
         }
 
-        private void LoadLocalizedTitlesFromXml()
+        private static string SteamGamesXmlPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AchievoLab", "cache", "steam_games.xml");
+
+        /// <summary>
+        /// Assigns loaded titles to the games. Null, meaning they could not be read, keeps the existing titles.
+        /// </summary>
+        private void ApplyLocalizedTitles(Dictionary<int, Dictionary<string, string>>? titlesByApp)
         {
-            try
+            if (titlesByApp == null) return;
+
+            foreach (var game in _allGames)
             {
-                var steamGamesXmlPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "AchievoLab", "cache", "steam_games.xml");
-
-                if (!File.Exists(steamGamesXmlPath))
+                if (titlesByApp.TryGetValue(game.ID, out var titles))
                 {
-                    AppLogger.LogDebug("steam_games.xml not found, using English titles only");
-                    return;
+                    game.LocalizedTitles = titles;
                 }
-
-                // MyOwnGames rewrites this whole file every 100 games while it runs, so reading it
-                // unlocked can land mid-write and throw. GameCacheService.RefreshAsync already
-                // takes this lock for the same file; this path was the one that did not.
-                using var fileLock = new CrossProcessFileLock(steamGamesXmlPath);
-                if (!fileLock.TryAcquire(TimeSpan.FromSeconds(5)))
-                {
-                    // Keep whatever titles are already loaded rather than dropping to English.
-                    AppLogger.LogDebug("steam_games.xml is locked by another process; keeping the current localized titles.");
-                    return;
-                }
-
-                var doc = XDocument.Load(steamGamesXmlPath);
-                var gameElements = doc.Root?.Elements("Game");
-
-                if (gameElements == null) return;
-
-                var localizedData = new Dictionary<int, Dictionary<string, string>>();
-
-                foreach (var gameElement in gameElements)
-                {
-                    if (int.TryParse(gameElement.Attribute("AppID")?.Value, out var appId))
-                    {
-                        var gameLocalizedTitles = new Dictionary<string, string>();
-
-                        foreach (var nameElement in gameElement.Elements())
-                        {
-                            var elementName = nameElement.Name.LocalName;
-                            if (elementName.StartsWith("Name_") && !string.IsNullOrEmpty(nameElement.Value))
-                            {
-                                var language = elementName.Substring(5);
-                                gameLocalizedTitles[language] = nameElement.Value;
-                            }
-                        }
-
-                        if (gameLocalizedTitles.Count > 0)
-                        {
-                            localizedData[appId] = gameLocalizedTitles;
-                        }
-                    }
-                }
-
-                foreach (var game in _allGames)
-                {
-                    if (localizedData.TryGetValue(game.ID, out var titles))
-                    {
-                        game.LocalizedTitles = titles;
-                    }
-                }
-
-                AppLogger.LogDebug($"Loaded localized titles from {steamGamesXmlPath} for {localizedData.Count} games");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.LogDebug($"Error loading localized titles: {ex.Message}");
             }
         }
 
@@ -1163,16 +1062,6 @@ namespace AnSAM
         private string? _loadedLanguage;
         public bool IsCoverLoading => _coverLoading;
 
-        public void ResetCover()
-        {
-            Dispatcher.UIThread.Post(() =>
-            {
-                IconUri = ImageLoadingHelper.GetNoIconPath();
-            });
-            _coverLoading = false;
-            _loadedLanguage = null;
-        }
-
         public void ClearLoadingState()
         {
             _coverLoading = false;
@@ -1184,8 +1073,6 @@ namespace AnSAM
             return _loadedLanguage != null &&
                    string.Equals(_loadedLanguage, language, StringComparison.OrdinalIgnoreCase);
         }
-
-        public string? GetLoadedLanguage() => _loadedLanguage;
 
         public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
@@ -1267,7 +1154,15 @@ namespace AnSAM
                 }
                 else
                 {
-                    Dispatcher.UIThread.Post(() => IconUri = noIconPath);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        // A load for the previous language ends without an image after a switch;
+                        // it must not remove the cover the new language has shown since.
+                        if (currentLanguage == SteamLanguageResolver.GetSteamLanguage())
+                        {
+                            IconUri = noIconPath;
+                        }
+                    });
                 }
             }
             catch (OperationCanceledException) { }

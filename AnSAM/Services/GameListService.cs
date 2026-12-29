@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
 using System.Diagnostics;
@@ -19,6 +20,10 @@ namespace AnSAM.Services
         private const int MaxSizeBytes = 4 * 1024 * 1024; // 4MB
         private const string CacheFileName = "games.xml";
         private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(30);
+
+        // Time without receiving any data, not a limit on the whole download: the file is about
+        // 2 MB, which a slow but working connection may need longer for.
+        private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
 
         /// <summary>
         /// Raised with a value from 0 to 100 representing download progress.
@@ -45,20 +50,30 @@ namespace AnSAM.Services
         /// </summary>
         /// <param name="baseDir">Directory to store cached data.</param>
         /// <param name="http">HttpClient used for downloading.</param>
-        public static async Task<byte[]> LoadAsync(string baseDir, HttpClient http)
+        /// <param name="timeProvider">Clock for the stall timeout; the system clock when null.</param>
+        /// <exception cref="GameListDownloadException">The download, the cache and the embedded list all failed.</exception>
+        public static async Task<byte[]> LoadAsync(string baseDir, HttpClient http, TimeProvider? timeProvider = null)
         {
             Directory.CreateDirectory(baseDir);
             var cachePath = Path.Combine(baseDir, CacheFileName);
 
-            if (TryGetValidCache(cachePath, out var cached))
+            try
             {
-                ReportStatus("Using cached game list...");
+                if (TryGetValidCache(cachePath, out var cached))
+                {
+                    ValidateAndParse(cached);
+                    ReportStatus("Using cached game list...");
 #if DEBUG
-                AppLogger.LogDebug($"Using cached game list at {cachePath}");
+                    AppLogger.LogDebug($"Using cached game list at {cachePath}");
 #endif
-                ValidateAndParse(cached);
-                ReportProgress(100);
-                return cached;
+                    ReportProgress(100);
+                    return cached;
+                }
+            }
+            catch (Exception ex)
+            {
+                // A damaged cache must not block every launch until it is 30 minutes old.
+                AppLogger.LogDebug($"Cached game list '{cachePath}' is unusable, downloading instead: {ex.GetType().Name} - {ex.Message}");
             }
 
             ReportStatus("Downloading game list...");
@@ -69,18 +84,23 @@ namespace AnSAM.Services
             byte[] data;
             try
             {
-                using var response = await http.GetAsync(GameListUrl, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+                // With ResponseHeadersRead, HttpClient.Timeout ends once the headers arrive, so a
+                // transfer that stalls in the body would otherwise hang forever.
+                using var stall = new CancellationTokenSource(StallTimeout, timeProvider ?? TimeProvider.System);
+
+                using var response = await http.GetAsync(GameListUrl, HttpCompletionOption.ResponseHeadersRead, stall.Token).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
                 var totalBytes = response.Content.Headers.ContentLength ?? 0;
-                await using var network = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                await using var network = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
                 await using var ms = new MemoryStream();
 
                 var buffer = new byte[81920];
                 int total = 0;
                 int read;
-                while ((read = await network.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false)) > 0)
+                while ((read = await network.ReadAsync(buffer.AsMemory(0, buffer.Length), stall.Token).ConfigureAwait(false)) > 0)
                 {
+                    stall.CancelAfter(StallTimeout);
                     total += read;
                     if (total > MaxSizeBytes)
                     {
@@ -94,17 +114,15 @@ namespace AnSAM.Services
                 }
 
                 data = ms.ToArray();
+                ValidateAndParse(data);
             }
-            catch (HttpRequestException ex)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException
+                or XmlException or InvalidDataException or InvalidOperationException)
             {
+                // Includes a 200 reply that is not the list, such as a captive portal's page.
+                AppLogger.LogDebug($"Game list download failed: {ex.GetType().Name} - {ex.Message}");
                 return HandleDownloadFailure(cachePath, ex);
             }
-            catch (TaskCanceledException ex)
-            {
-                return HandleDownloadFailure(cachePath, ex);
-            }
-
-            ValidateAndParse(data);
 
             // Per-process temp name: a fixed ".tmp" collides when more than one AchievoLab
             // executable refreshes the cache at the same time.
@@ -199,34 +217,6 @@ namespace AnSAM.Services
         }
 
         /// <summary>
-        /// Attempts to load and parse the cached game list if it is still fresh.
-        /// </summary>
-        /// <param name="baseDir">Directory containing the cached file.</param>
-        /// <returns>True if a recent cache was loaded and parsed.</returns>
-        public static bool TryLoadCache(string baseDir)
-        {
-            var cachePath = Path.Combine(baseDir, CacheFileName);
-            try
-            {
-                if (!TryGetValidCache(cachePath, out var data))
-                {
-                    Games = Array.Empty<GameInfo>();
-                    return false;
-                }
-
-                ValidateAndParse(data);
-                ReportStatus("Using cached game list...");
-                ReportProgress(100);
-                return true;
-            }
-            catch
-            {
-                Games = Array.Empty<GameInfo>();
-                return false;
-            }
-        }
-
-        /// <summary>
         /// Determines whether a cached game list exists and is within the freshness window.
         /// </summary>
         private static bool TryGetValidCache(string cachePath, out byte[] data)
@@ -250,6 +240,7 @@ namespace AnSAM.Services
         /// <summary>
         /// Validates the XML game list and populates <see cref="Games"/>.
         /// </summary>
+        /// <exception cref="InvalidDataException">The document is well-formed but lists no games.</exception>
         private static void ValidateAndParse(byte[] data)
         {
             using var ms = new MemoryStream(data);
@@ -289,6 +280,11 @@ namespace AnSAM.Services
 #endif
                     reader.MoveToContent();
                 }
+            }
+
+            if (parsed.Count == 0)
+            {
+                throw new InvalidDataException("The game list contains no games.");
             }
 
             Games = parsed;
