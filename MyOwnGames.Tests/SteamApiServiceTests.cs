@@ -6,8 +6,9 @@ using System.Threading.Tasks;
 using MyOwnGames;
 using Xunit;
 
-namespace AnSAM.Tests
+namespace MyOwnGames.Tests
 {
+    [Collection("SteamApiRateLimitBlock")]
     public class SteamApiServiceTests
     {
         [Theory]

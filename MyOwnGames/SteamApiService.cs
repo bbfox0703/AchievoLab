@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Globalization;
@@ -61,11 +61,15 @@ namespace MyOwnGames
         private readonly bool _disposeHttpClient;
 
         /// <summary>
-        /// Flag indicating whether this instance owns the rate limiters and should dispose them.
-        /// True if rate limiters were created internally via <see cref="RateLimiterService.FromAppSettings"/>.
+        /// Flag indicating whether this instance owns the general rate limiter and should dispose it.
+        /// True if it was created internally via <see cref="RateLimiterService.FromAppSettings"/>.
         /// </summary>
         private readonly bool _ownsRateLimiter;
-        private readonly bool _ownsSteamRateLimiter;
+
+        /// <summary>
+        /// Shared with the cover downloads, which call the same Store endpoint.
+        /// </summary>
+        private readonly StoreApiThrottle _storeApiThrottle;
 
         /// <summary>
         /// Flag indicating whether this instance has been disposed.
@@ -103,13 +107,6 @@ namespace MyOwnGames
         }
 
         /// <summary>
-        /// JSON serializer options configured for Steam API response deserialization.
-        /// Uses source-generated context for AOT compatibility.
-        /// </summary>
-        private static readonly JsonSerializerOptions JsonOptions =
-            new() { TypeInfoResolver = SteamApiJsonContext.Default };
-
-        /// <summary>
         /// Initializes a new instance of <see cref="SteamApiService"/> with the specified API key.
         /// Uses the shared HttpClient and default rate limiter configuration.
         /// </summary>
@@ -133,14 +130,17 @@ namespace MyOwnGames
         /// <param name="disposeHttpClient">Whether to dispose the HttpClient when this instance is disposed.</param>
         /// <param name="rateLimiter">Rate limiter for general API calls (null to create from appsettings.json).</param>
         /// <param name="steamRateLimiter">Rate limiter for Steam API calls (null to use same as rateLimiter).</param>
+        /// <param name="storeApiThrottle">Records refusals by the Store (null to use <see cref="StoreApiThrottle.Shared"/>).</param>
         /// <exception cref="ArgumentNullException">Thrown if httpClient is null.</exception>
         /// <exception cref="ArgumentException">Thrown if API key is invalid.</exception>
         /// <remarks>
         /// If disposeHttpClient is true, this constructor configures the HttpClient with:
         /// - 30-second timeout
         /// - Chrome-like User-Agent header (if not already set)
+        ///
+        /// Rate limiters passed in stay the caller's to dispose.
         /// </remarks>
-        public SteamApiService(string apiKey, HttpClient httpClient, bool disposeHttpClient = false, RateLimiterService? rateLimiter = null, RateLimiterService? steamRateLimiter = null)
+        public SteamApiService(string apiKey, HttpClient httpClient, bool disposeHttpClient = false, RateLimiterService? rateLimiter = null, RateLimiterService? steamRateLimiter = null, StoreApiThrottle? storeApiThrottle = null)
         {
             ValidateCredentials(apiKey);
             _apiKey = apiKey;
@@ -148,8 +148,8 @@ namespace MyOwnGames
             _disposeHttpClient = disposeHttpClient;
             _ownsRateLimiter = rateLimiter == null;
             _rateLimiter = rateLimiter ?? RateLimiterService.FromAppSettings();
-            _ownsSteamRateLimiter = steamRateLimiter != null && steamRateLimiter != _rateLimiter;
             _steamRateLimiter = steamRateLimiter ?? _rateLimiter;
+            _storeApiThrottle = storeApiThrottle ?? StoreApiThrottle.Shared;
 
             if (_disposeHttpClient)
             {
@@ -297,12 +297,16 @@ namespace MyOwnGames
 
                 return total;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 // Cancellation is not an error and must keep its type: wrapping it meant the
                 // caller's catch (OperationCanceledException) never matched, so pressing Stop
-                // reported a failure instead of "cancelled".
-                throw new Exception($"Error fetching Steam games: {ex.Message}", ex);
+                // reported a failure instead of "cancelled". HttpClient reports its timeout with
+                // the same type, though, and that one is a failure.
+                var reason = ex is OperationCanceledException
+                    ? "Steam did not answer in time. Please check your connection and try again."
+                    : ex.Message;
+                throw new Exception($"Error fetching Steam games: {reason}", ex);
             }
         }
 
@@ -332,10 +336,10 @@ namespace MyOwnGames
 
             // Already rate limited — every further call would fail the same way, so stop the run
             // instead of quietly marking every remaining game as unlocalizable.
-            if (IsSteamApiBlocked())
+            if (IsSteamApiBlocked() || _storeApiThrottle.IsBlocked)
             {
                 throw new InvalidOperationException(
-                    "Steam Store API is rate limited (HTTP 429). Localized names are unavailable; please try again later.");
+                    "The Steam Store is refusing requests for now (HTTP 429 or 403). Localized names are unavailable; please try again later.");
             }
 
             try
@@ -364,10 +368,16 @@ namespace MyOwnGames
                     AppLogger.LogDebug($"No localized name available for {appId} in {targetLanguage}, using English fallback");
                 }
             }
-            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // 429 already recorded by GetStringWithRateLimitCheckAsync, Steam API blocked for 30 minutes
-                AppLogger.LogDebug($"Rate limited when getting localized name for {appId}. Steam API blocked for 30 minutes.");
+                // Must end the run. Reported as an unavailable name, a cancelled lookup of the last
+                // game would let the run finish as if it were complete.
+                throw;
+            }
+            catch (HttpRequestException ex) when (IsRefusal(ex.StatusCode))
+            {
+                // Already recorded by GetStringWithRateLimitCheckAsync; the next lookup stops the run.
+                AppLogger.LogDebug($"The Store refused the lookup of the localized name for {appId}: {ex.Message}");
             }
             catch (Exception ex)
             {
@@ -458,11 +468,15 @@ namespace MyOwnGames
         /// <param name="url">URL to request.</param>
         /// <param name="cancellationToken">Token to cancel the operation.</param>
         /// <returns>Response content as string.</returns>
+        /// <param name="useApiKey">True for the Steam Web API, which needs the key; false for the Store.</param>
         /// <exception cref="HttpRequestException">Thrown if HTTP 429 is received or other HTTP error occurs.</exception>
         /// <remarks>
         /// If HTTP 429 (Too Many Requests) is detected:
         /// - Records a 30-minute block via RecordSteamApiRateLimit()
         /// - Throws HttpRequestException with descriptive message
+        ///
+        /// A 429 or 403 from the Store is also reported to the shared <see cref="StoreApiThrottle"/>,
+        /// so that cover downloads stop calling it too.
         ///
         /// All other HTTP errors are propagated via EnsureSuccessStatusCode().
         /// </remarks>
@@ -475,15 +489,24 @@ namespace MyOwnGames
             }
             using var response = await _httpClient.SendAsync(request, cancellationToken);
 
-            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            if (!useApiKey && IsRefusal(response.StatusCode))
+            {
+                var retryAfter = response.Headers.RetryAfter;
+                _storeApiThrottle.ReportRefused(retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow));
+            }
+
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
             {
                 RecordSteamApiRateLimit();
-                throw new HttpRequestException($"Steam API rate limit exceeded (429). Blocked for 30 minutes.");
+                throw new HttpRequestException("Steam API rate limit exceeded (429). Blocked for 30 minutes.", null, response.StatusCode);
             }
 
             response.EnsureSuccessStatusCode();
             return await response.Content.ReadAsStringAsync(cancellationToken);
         }
+
+        private static bool IsRefusal(HttpStatusCode? statusCode) =>
+            statusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden;
 
         /// <summary>
         /// Deserializes JSON response from IPlayerService/GetOwnedGames API.
@@ -531,11 +554,6 @@ namespace MyOwnGames
             if (_disposeHttpClient)
             {
                 _httpClient.Dispose();
-            }
-
-            if (_ownsSteamRateLimiter)
-            {
-                _steamRateLimiter.Dispose();
             }
 
             if (_ownsRateLimiter)
@@ -645,46 +663,6 @@ namespace MyOwnGames
         /// Gets or sets the logo image hash (used to construct logo URL).
         /// </summary>
         public string img_logo_url { get; set; } = "";
-    }
-
-    /// <summary>
-    /// Root response object from Steam Web API ISteamApps/GetAppList endpoint.
-    /// Contains the complete list of all Steam applications.
-    /// </summary>
-    public class AppListResponse
-    {
-        /// <summary>
-        /// Gets or sets the app list data.
-        /// </summary>
-        public AppList? applist { get; set; }
-    }
-
-    /// <summary>
-    /// Contains the array of all Steam applications from GetAppList endpoint.
-    /// </summary>
-    public class AppList
-    {
-        /// <summary>
-        /// Gets or sets the array of app information objects.
-        /// </summary>
-        public AppInfo[]? apps { get; set; }
-    }
-
-    /// <summary>
-    /// Basic information about a Steam application from the app list.
-    /// Contains only App ID and name.
-    /// </summary>
-    public class AppInfo
-    {
-        /// <summary>
-        /// Gets or sets the Steam App ID.
-        /// </summary>
-        public int appid { get; set; }
-
-        /// <summary>
-        /// Gets or sets the application name.
-        /// </summary>
-        public string name { get; set; } = "";
     }
 
     /// <summary>

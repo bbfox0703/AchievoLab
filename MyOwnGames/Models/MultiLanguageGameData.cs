@@ -18,34 +18,5 @@ namespace MyOwnGames.Services
         /// Value: localized game name
         /// </summary>
         public Dictionary<string, string> LocalizedNames { get; set; } = new();
-        
-        /// <summary>
-        /// Gets the localized name for a specific language, with fallback to English
-        /// </summary>
-        /// <param name="language">Language code</param>
-        /// <returns>Localized name or English name if not available</returns>
-        public string GetLocalizedName(string language)
-        {
-            if (!string.IsNullOrEmpty(language) && 
-                LocalizedNames.TryGetValue(language, out var localizedName) && 
-                !string.IsNullOrEmpty(localizedName))
-            {
-                return localizedName;
-            }
-            
-            // Fallback to English
-            return NameEn;
-        }
-        
-        /// <summary>
-        /// Gets all available languages for this game
-        /// </summary>
-        /// <returns>List of language codes</returns>
-        public List<string> GetAvailableLanguages()
-        {
-            var languages = new List<string> { "english" }; // English is always available
-            languages.AddRange(LocalizedNames.Keys);
-            return languages;
-        }
     }
 }
