@@ -71,6 +71,18 @@ public class GameListServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task UnusableEntries_AreSkippedAndTheRestIsRead()
+    {
+        const string xml = "<games><game>1</game><game type=\"demo\"> 2 </game><game></game><game>abc</game>\n" +
+                           "  <game>0</game> <game>-5</game><game>99999999999</game><!-- note --><game>3</game></games>";
+        using var http = new HttpClient(new StubHandler(() => new StringContent(xml)));
+
+        await GameListService.LoadAsync(_dir, http);
+
+        Assert.Equal(new[] { 1, 2, 3 }, GameListService.Games.Select(g => g.Id));
+    }
+
+    [Fact]
     public async Task FreshCache_IsUsedWithoutDownloading()
     {
         WriteCache(OldCacheXml, age: TimeSpan.Zero);

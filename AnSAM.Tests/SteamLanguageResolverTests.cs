@@ -74,4 +74,26 @@ public class SteamLanguageResolverTests
             CultureInfo.CurrentUICulture = original;
         }
     }
+
+    [Fact]
+    public void Override_WinsUntilItIsBlank()
+    {
+        try
+        {
+            SteamLanguageResolver.OverrideLanguage = "thai";
+            Assert.Equal("thai", SteamLanguageResolver.GetSteamLanguage());
+
+            SteamLanguageResolver.OverrideLanguage = "  ";
+            Assert.Null(SteamLanguageResolver.OverrideLanguage);
+        }
+        finally
+        {
+            SteamLanguageResolver.OverrideLanguage = null;
+        }
+    }
+
+    [Fact]
+    public void EveryWindowsCulture_GivesALanguageTheAppOffers() =>
+        Assert.All(CultureInfo.GetCultures(CultureTypes.AllCultures), culture =>
+            Assert.Contains(SteamLanguageResolver.GetSteamLanguage(culture), SteamLanguageResolver.SupportedLanguages));
 }

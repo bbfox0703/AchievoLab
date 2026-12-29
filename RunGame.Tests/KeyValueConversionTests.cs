@@ -56,5 +56,31 @@ namespace RunGame.Tests
                 CultureInfo.CurrentCulture = previous;
             }
         }
+
+        [Fact]
+        public void Numbers_AreConvertedBetweenTypes_AndFallBackToTheDefault()
+        {
+            Assert.Equal(12, Node(KeyValueType.String, "12").AsInteger(-1));
+            Assert.Equal(-1, Node(KeyValueType.String, "twelve").AsInteger(-1));
+            Assert.Equal(-1, Node(KeyValueType.String, "99999999999").AsInteger(-1));
+            Assert.Equal(12, Node(KeyValueType.Int32, 12).AsInteger(-1));
+            Assert.Equal(12, Node(KeyValueType.Float32, 12.9f).AsInteger(-1));
+            Assert.Equal(1.5f, Node(KeyValueType.WideString, "1.5").AsFloat(-1));
+            Assert.Equal(3f, Node(KeyValueType.Int32, 3).AsFloat(-1));
+            Assert.Equal(-1f, Node(KeyValueType.UInt64, 3ul).AsFloat(-1));
+            Assert.Equal("12", Node(KeyValueType.Int32, 12).AsString("none"));
+        }
+
+        [Fact]
+        public void MissingNode_AlwaysGivesTheDefault()
+        {
+            var missing = new KeyValue()["nothing"]["here"];
+
+            Assert.False(missing.Valid);
+            Assert.Equal(7, missing.AsInteger(7));
+            Assert.Equal(7f, missing.AsFloat(7));
+            Assert.Equal("seven", missing.AsString("seven"));
+            Assert.True(missing.AsBoolean(true));
+        }
     }
 }

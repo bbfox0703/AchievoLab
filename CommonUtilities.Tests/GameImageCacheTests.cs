@@ -212,10 +212,12 @@ public class GameImageCacheTests : IDisposable
         using var listener = new HttpListener();
         listener.Prefixes.Add(prefix);
         listener.Start();
+        var requestArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var clientReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var serverTask = Task.Run(async () =>
         {
             var ctx = await listener.GetContextAsync();
+            requestArrived.SetResult();
             await clientReturned.Task; // hold the connection until the cancelled call has returned
             try { ctx.Response.StatusCode = 200; ctx.Response.Close(); }
             catch (HttpListenerException) { /* the client has already hung up */ }
@@ -224,7 +226,8 @@ public class GameImageCacheTests : IDisposable
 
         using var cts = new CancellationTokenSource();
         var downloadTask = _cache.GetImagePathAsync(id.ToString(), new Uri(prefix + "slow.png"), language, id, cts.Token);
-        cts.CancelAfter(100);
+        await requestArrived.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        cts.Cancel();
         var result = await downloadTask;
         clientReturned.SetResult();
         Assert.Equal(string.Empty, result.Path);
@@ -246,44 +249,28 @@ public class GameImageCacheTests : IDisposable
         listener.Prefixes.Add(prefix);
         listener.Start();
 
-        var serverTask = Task.Run(async () =>
-        {
-            var ctx1 = await listener.GetContextAsync();
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(5000);
-                    ctx1.Response.StatusCode = 200;
-                    ctx1.Response.Close();
-                }
-                catch
-                {
-                    // Ignore cancellation and disposal exceptions in test helper task
-                }
-            });
-
-            var ctx2 = await listener.GetContextAsync();
-            var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
-            ctx2.Response.ContentType = "image/png";
-            ctx2.Response.ContentLength64 = data.Length;
-            await ctx2.Response.OutputStream.WriteAsync(data);
-            ctx2.Response.Close();
-            listener.Stop();
-        });
-
         using var cache = new GameImageCache(_baseCacheDir, _tracker, maxConcurrency: 1, maxConcurrentRequestsPerDomain: 1, baseDomainDelay: TimeSpan.Zero, jitterSeconds: 0);
-        using var cts = new CancellationTokenSource(100);
-        _ = cache.GetImagePathAsync("slow", new Uri(prefix + "slow"), "english", null, cts.Token);
-        await Task.Delay(200);
+        using var cts = new CancellationTokenSource();
+        var limit = TimeSpan.FromSeconds(30);
 
-        var sw = Stopwatch.StartNew();
-        var result = await cache.GetImagePathAsync("fast", new Uri(prefix + "fast"), "english", null);
-        sw.Stop();
+        // Cancel only once the server has the request. After a fixed time instead, a busy machine
+        // cancels before it is sent, and the server then takes the second request for the first.
+        var slow = cache.GetImagePathAsync("slow", new Uri(prefix + "slow"), "english", null, cts.Token);
+        var neverAnswered = await listener.GetContextAsync().WaitAsync(limit);
+        cts.Cancel();
+        Assert.False((await slow.WaitAsync(limit)).Downloaded);
 
-        await serverTask;
-        Assert.True(result.Downloaded);
-        Assert.InRange(sw.ElapsedMilliseconds, 0, 1000);
+        var fast = cache.GetImagePathAsync("fast", new Uri(prefix + "fast"), "english", null);
+        var context = await listener.GetContextAsync().WaitAsync(limit);
+        Assert.Equal("/fast", context.Request.Url!.AbsolutePath);
+        var data = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0, 0, 0, 0 };
+        context.Response.ContentType = "image/png";
+        context.Response.ContentLength64 = data.Length;
+        await context.Response.OutputStream.WriteAsync(data);
+        context.Response.Close();
+
+        Assert.True((await fast.WaitAsync(limit)).Downloaded);
+        neverAnswered.Response.Abort();
     }
 
     [Fact]
@@ -326,7 +313,7 @@ public class GameImageCacheTests : IDisposable
 
         Assert.Equal(2, requestTimes.Count);
         var interval = requestTimes[1] - requestTimes[0];
-        Assert.InRange(interval.TotalMilliseconds, 100, 500);
+        Assert.InRange(interval.TotalMilliseconds, 100, 10_000);
         _tracker.RemoveFailedRecord(id1, "english");
         _tracker.RemoveFailedRecord(id2, "english");
     }

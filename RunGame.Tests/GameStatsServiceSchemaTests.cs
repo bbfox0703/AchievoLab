@@ -148,6 +148,43 @@ namespace RunGame.Tests
         }
 
         [Fact]
+        public void LoadUserGameStatsSchema_FallsBackFromLanguageToEnglishToTheId()
+        {
+            static (string, object) Names(string key, params (string, object)[] names) => (key, names);
+            WriteSchema(new (string, object)[]
+            {
+                ("type", "ACHIEVEMENTS"),
+                ("bits", new (string, object)[]
+                {
+                    ("0", new (string, object)[]
+                    {
+                        ("name", "both"), ("permission", 2),
+                        ("display", new[] { Names("name", ("english", "Both"), ("tchinese", "兩者")), Names("desc", ("english", "Unlock all")) })
+                    }),
+                    ("1", new (string, object)[] { ("name", "english"), ("display", new[] { Names("name", ("english", "Only English")) }) }),
+                    ("2", new (string, object)[] { ("name", "plain"), ("display", new (string, object)[] { ("name", "Unlocalized") }) }),
+                    ("3", new (string, object)[] { ("name", "nameless") }),
+                })
+            });
+            foreach (var id in new[] { "both", "english", "plain", "nameless" }) _mockSteamClient.SetAchievementData(id, false, 0);
+
+            Assert.True(_service.LoadUserGameStatsSchema("tchinese"));
+            var rows = _service.GetAchievements().ToDictionary(a => a.Id);
+
+            Assert.Equal("兩者", rows["both"].Name);
+            Assert.Equal("Both", rows["both"].EnglishName);
+            // What completionist protection looks at, whatever the display language
+            Assert.Equal("Unlock all", rows["both"].EnglishDescription);
+            Assert.True(rows["both"].IsProtected);
+            Assert.Equal("Only English", rows["english"].Name);
+            Assert.Equal("Unlocalized", rows["plain"].Name);
+            Assert.Equal("nameless", rows["nameless"].Name);
+
+            Assert.True(_service.LoadUserGameStatsSchema("english"));
+            Assert.Equal("Both", _service.GetAchievements().Single(a => a.Id == "both").Name);
+        }
+
+        [Fact]
         public void LoadUserGameStatsSchema_WhenReloadFails_KeepsProtectionData()
         {
             WriteSchema(new (string, object)[]

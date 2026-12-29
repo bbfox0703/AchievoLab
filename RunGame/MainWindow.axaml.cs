@@ -559,24 +559,10 @@ namespace RunGame
             bool showLockedOnly = ShowLockedButton.IsChecked == true;
             bool showUnlockedOnly = ShowUnlockedButton.IsChecked == true;
 
-            bool Contains(string? text) =>
-                !string.IsNullOrEmpty(text) && text.Contains(searchText, StringComparison.OrdinalIgnoreCase);
-
             _achievements.Clear();
             foreach (var achievement in _allAchievements)
             {
-                bool matchesSearch = searchText.Length == 0 ||
-                    Contains(achievement.Name) ||
-                    Contains(achievement.Description) ||
-                    Contains(achievement.EnglishName) ||
-                    Contains(achievement.EnglishDescription) ||
-                    Contains(achievement.Id);
-
-                bool matchesFilter = (!showLockedOnly && !showUnlockedOnly) ||
-                    (showLockedOnly && !achievement.IsAchieved) ||
-                    (showUnlockedOnly && achievement.IsAchieved);
-
-                if (matchesSearch && matchesFilter)
+                if (AchievementFilter.Matches(achievement, searchText, showLockedOnly, showUnlockedOnly))
                 {
                     _achievements.Add(achievement);
                 }

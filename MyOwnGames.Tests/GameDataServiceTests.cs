@@ -233,5 +233,22 @@ namespace MyOwnGames.Tests
             Assert.Equal("Loaded 3 saved games (exported: 2026-01-24, language: japanese)", GameExportInfo.DescribeSavedGames(3, info));
             Assert.Equal("Loaded 3 saved games", GameExportInfo.DescribeSavedGames(3, new GameExportInfo()));
         }
+
+        [Theory]
+        [InlineData(ApiKey, "0123****cdef")]
+        [InlineData("short", "****")]
+        public async Task ApiKey_IsNeverWrittenInFull(string key, string expected)
+        {
+            await _service.AppendGamesAsync(new[] { Game(10, "One") }, AccountA, key);
+
+            var xml = File.ReadAllText(XmlPath);
+            Assert.DoesNotContain(key, xml);
+            Assert.Equal(expected, (string?)XDocument.Parse(xml).Root!.Attribute("ApiKeyHash"));
+        }
+
+        [Fact]
+        public void SteamIdHash_StaysTheSameBetweenVersions() =>
+            // Saved files are recognised by it
+            Assert.Equal("17e6c523d23b7d908e9daef4d2d8cf307740ba396581627072be951a862b26f1", GameDataService.GetSteamIdHash(AccountA));
     }
 }

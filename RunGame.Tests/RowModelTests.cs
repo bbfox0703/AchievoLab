@@ -117,5 +117,35 @@ namespace RunGame.Tests
 
             Assert.Equal([nameof(AchievementInfo.UnlockTime)], changed);
         }
+
+        [Theory]
+        [InlineData(false, false, false, "Locked")]
+        [InlineData(true, true, false, "Unlocked")]
+        [InlineData(false, true, true, "Locked → Unlocked")]
+        [InlineData(true, false, true, "Unlocked → Locked")]
+        public void StagedChange_ShowsBothStates_AndCanBeDiscarded(bool achieved, bool desired, bool modified, string status)
+        {
+            var row = Rows.Achievement("A", achieved, desired);
+            Assert.Equal(modified, row.IsModified);
+            Assert.Equal(status, row.StatusText);
+
+            row.ResetStaging();
+
+            Assert.False(row.IsModified);
+            Assert.Equal(achieved, row.IsAchieved);
+        }
+
+        [Fact]
+        public void Ticking_UpdatesTheStatusButLeavesTheIconAlone()
+        {
+            var row = Rows.Achievement("A");
+            var changed = new List<string?>();
+            row.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+            row.DesiredAchieved = true;
+            row.DesiredAchieved = true;
+
+            Assert.Equal(new[] { "DesiredAchieved", "IsModified", "StatusText" }, changed);
+        }
     }
 }

@@ -62,5 +62,17 @@ namespace CommonUtilities.Tests
             Assert.Equal(tuned, File.ReadAllText(_path));
             Assert.Equal(new[] { _path }, Directory.GetFiles(_dir));
         }
+
+        [Fact]
+        public void ValidJsonWithCommentsAndTrailingCommas_IsLeftUntouched()
+        {
+            const string tuned = "{\n  // my own value\n  \"Tuned\": 1,\n}";
+            File.WriteAllText(_path, tuned);
+
+            Assert.False(new ConfigurationFileManager(_path, Defaults).EnsureConfigurationExists());
+
+            Assert.Equal(tuned, File.ReadAllText(_path));
+            Assert.Equal(_path, Assert.Single(Directory.GetFiles(_dir)));
+        }
     }
 }

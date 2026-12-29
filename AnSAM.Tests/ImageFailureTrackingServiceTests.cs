@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 using CommonUtilities;
 using Xunit;
@@ -204,6 +205,58 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "english")?
                 .Attribute("FailureCount");
             Assert.Equal(1, failureCount);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void BackOff_StopsGrowingAtTwoWeeks_EvenForHugeCounts()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        var tracker = new ImageFailureTrackingService(tempDir);
+
+        try
+        {
+            void Write(int failureCount, double minutesAgo) => new XDocument(new XElement("ImageFailures",
+                new XElement("Game", new XAttribute("AppId", 1),
+                    new XElement("Language",
+                        new XAttribute("Code", "english"),
+                        new XAttribute("LastFailed", DateTime.UtcNow.AddMinutes(-minutesAgo).ToString("yyyy-MM-ddTHH:mm:ssZ")),
+                        new XAttribute("FailureCount", failureCount))))).Save(tracker.GetXmlFilePath());
+
+            // 59 would overflow a 32-bit shift
+            foreach (int count in new[] { 12, 30, 59 })
+            {
+                Write(count, 20480 - 5);
+                Assert.True(tracker.ShouldSkipDownload(1));
+                Write(count, 20480 + 5);
+                Assert.False(tracker.ShouldSkipDownload(1));
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task TwoTrackersOnOneFile_KeepEachOthersRecords()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+
+        try
+        {
+            // As with AnSAM and MyOwnGames running side by side
+            var trackers = new[] { new ImageFailureTrackingService(tempDir), new ImageFailureTrackingService(tempDir) };
+            await Task.WhenAll(trackers.Select((tracker, t) => Task.Run(() =>
+            {
+                for (int i = 0; i < 10; i++) tracker.RecordFailedDownload(100 * (t + 1) + i);
+            })));
+
+            Assert.Equal(20, trackers[0].GetFailedRecords().Count);
         }
         finally
         {

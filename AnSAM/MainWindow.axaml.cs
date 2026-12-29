@@ -635,41 +635,7 @@ namespace AnSAM
         private void FilterGames(string? keyword)
         {
             string kw = keyword ?? string.Empty;
-            bool hasKeyword = kw.Length > 0;
-            int index = 0;
-            foreach (var game in _allGames)
-            {
-                if (hasKeyword)
-                {
-                    bool matchCurrentTitle = !string.IsNullOrEmpty(game.Title) &&
-                                            game.Title.Contains(kw, StringComparison.OrdinalIgnoreCase);
-                    bool matchEnglishTitle = !string.IsNullOrEmpty(game.EnglishTitle) &&
-                                            game.EnglishTitle.Contains(kw, StringComparison.OrdinalIgnoreCase);
-                    bool matchAppId = game.ID.ToString().Contains(kw);
-
-                    if (!matchCurrentTitle && !matchEnglishTitle && !matchAppId)
-                    {
-                        continue;
-                    }
-                }
-
-                while (index < Games.Count && !ReferenceEquals(Games[index], game))
-                {
-                    Games.RemoveAt(index);
-                }
-
-                if (index >= Games.Count)
-                {
-                    Games.Add(game);
-                }
-
-                index++;
-            }
-
-            while (Games.Count > index)
-            {
-                Games.RemoveAt(Games.Count - 1);
-            }
+            GameListFilter.Sync(Games, _allGames.Where(g => GameListFilter.Matches(g.Title, g.EnglishTitle, g.ID, kw)));
 
             StatusText.Text = $"Showing {Games.Count} of {_allGames.Count} games";
 

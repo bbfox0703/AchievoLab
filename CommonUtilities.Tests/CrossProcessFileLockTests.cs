@@ -173,5 +173,33 @@ namespace CommonUtilities.Tests
             cts.Cancel();
             Assert.False(await waiting);
         }
+
+        [Fact]
+        public async Task Handles_ReportWhetherTheyHoldTheLockAndReleaseIt()
+        {
+            using var first = new CrossProcessFileLock(_target);
+            using var second = new CrossProcessFileLock(_target);
+
+            using (var held = first.AcquireHandle(TimeSpan.FromSeconds(1)))
+            {
+                Assert.True(held.IsAcquired);
+
+                await using var refused = await second.AcquireHandleAsync(TimeSpan.Zero, TestContext.Current.CancellationToken);
+                Assert.False(refused.IsAcquired);
+            }
+
+            // Disposing the refused handle must not have released someone else's lock, and
+            // disposing the held one must have released its own.
+            using var next = second.AcquireHandle(TimeSpan.Zero);
+            Assert.True(next.IsAcquired);
+        }
+
+        [Fact]
+        public void TryAcquire_AfterDispose_Throws()
+        {
+            var fileLock = new CrossProcessFileLock(_target);
+            fileLock.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => fileLock.TryAcquire(TimeSpan.Zero));
+        }
     }
 }

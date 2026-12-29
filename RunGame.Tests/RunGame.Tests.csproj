@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="../RunGame/Services/GameStatsService.cs" Link="GameStatsService.cs" />
     <Compile Include="../RunGame/Services/AchievementCompletionDetector.cs" Link="AchievementCompletionDetector.cs" />
+    <Compile Include="../RunGame/Services/AchievementFilter.cs" Link="AchievementFilter.cs" />
     <Compile Include="../RunGame/Services/AchievementIconService.cs" Link="AchievementIconService.cs" />
     <Compile Include="../RunGame/Services/AchievementTimerService.cs" Link="AchievementTimerService.cs" />
     <Compile Include="../RunGame/Services/AppIdArgument.cs" Link="AppIdArgument.cs" />

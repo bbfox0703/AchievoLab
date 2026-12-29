@@ -187,6 +187,63 @@ namespace MyOwnGames.Tests
             Assert.Equal("Counter-Strike", retrievedGames[0].NameLocalized); // Fallback to English
         }
 
+        public static TheoryData<string, string, bool> LocalizedReplies => new()
+        {
+            { "real name", "{\"10\":{\"success\":true,\"data\":{\"name\":\"Spiel\"}}}", true },
+            { "no such app", "{\"10\":{\"success\":false}}", false },
+            { "malformed", "{\"10\":", false },
+            { "null", "null", false },
+        };
+
+        [Theory]
+        [MemberData(nameof(LocalizedReplies))]
+        public async Task GetOwnedGamesAsync_MarksOnlyRealLocalizedNamesAsResolved(string reply, string json, bool resolved)
+        {
+            // A name marked as resolved is saved and never looked up again
+            var game = await FetchOneGameAsync(new MockSteamHttpHandler().WithAppDetailsAction(10,
+                () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) })));
+
+            Assert.True(resolved == game.LocalizedNameResolved, reply);
+            Assert.Equal(resolved ? "Spiel" : "Game", game.NameLocalized);
+        }
+
+        [Fact]
+        public async Task GetOwnedGamesAsync_ServerErrorDuringLookup_IsNotResolved()
+        {
+            var game = await FetchOneGameAsync(new MockSteamHttpHandler().WithAppDetailsStatus(10, HttpStatusCode.InternalServerError));
+
+            Assert.False(game.LocalizedNameResolved);
+        }
+
+        [Fact]
+        public async Task ApiKey_IsSentOnlyToTheWebApiAndNeverInAUrl()
+        {
+            var handler = new MockSteamHttpHandler().WithAppDetailsResponse(10, "german", "Spiel");
+
+            await FetchOneGameAsync(handler);
+
+            Assert.Equal(2, handler.Requests.Count);
+            Assert.All(handler.Requests, r => Assert.DoesNotContain(ValidApiKey, r.Uri.AbsoluteUri));
+            Assert.Equal(ValidApiKey, Assert.Single(handler.Requests, r => r.Uri.Host == "api.steampowered.com").ApiKey);
+            Assert.Null(Assert.Single(handler.Requests, r => r.Uri.Host == "store.steampowered.com").ApiKey);
+        }
+
+        private async Task<SteamGame> FetchOneGameAsync(MockSteamHttpHandler handler)
+        {
+            handler.WithOwnedGamesResponse(ValidSteamId, new[] { new OwnedGame { appid = 10, name = "Game" } });
+            using var httpClient = new HttpClient(handler);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter,
+                new StoreApiThrottle(TimeSpan.Zero, new JumpingClock()));
+
+            var games = new List<SteamGame>();
+            await service.GetOwnedGamesAsync(ValidSteamId, "german", game =>
+            {
+                games.Add(game);
+                return Task.CompletedTask;
+            });
+            return Assert.Single(games);
+        }
+
         [Fact]
         public async Task GetOwnedGamesAsync_EmptyGameList_ReturnsZero()
         {
@@ -602,6 +659,9 @@ namespace MyOwnGames.Tests
         private bool _hang;
         private readonly TaskCompletionSource _requestStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>Every request so far, with the API key header it carried.</summary>
+        public List<(Uri Uri, string? ApiKey)> Requests { get; } = new();
+
         /// <summary>Completes when the first request has arrived.</summary>
         public Task RequestStarted => _requestStarted.Task;
 
@@ -695,6 +755,7 @@ namespace MyOwnGames.Tests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Requests.Add((request.RequestUri!, request.Headers.TryGetValues("x-webapi-key", out var keys) ? string.Join(",", keys) : null));
             _requestStarted.TrySetResult();
 
             if (_hang)
