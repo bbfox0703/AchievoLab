@@ -10,7 +10,7 @@ public class DomainRateLimiterTests
     [Fact]
     public async Task WaitAsync_CancelDuringDomainDelay_ReleasesSemaphore()
     {
-        using var limiter = new DomainRateLimiter(maxConcurrentRequestsPerDomain: 1, baseDomainDelay: TimeSpan.FromMilliseconds(500), jitterSeconds: 0);
+        using var limiter = new DomainRateLimiter(maxConcurrentRequestsPerDomain: 1, baseDomainDelay: TimeSpan.FromSeconds(3), jitterSeconds: 0);
         limiter.RecordCall(new Uri("http://example.com"), success: true);
 
         await AssertCancelledWaitFreesTheSlot(limiter);
@@ -19,7 +19,7 @@ public class DomainRateLimiterTests
     [Fact]
     public async Task WaitAsync_CancelDuringTokenDelay_ReleasesSemaphore()
     {
-        using var limiter = new DomainRateLimiter(maxConcurrentRequestsPerDomain: 1, capacity: 1, fillRatePerSecond: 2, initialTokens: 0,
+        using var limiter = new DomainRateLimiter(maxConcurrentRequestsPerDomain: 1, capacity: 1, fillRatePerSecond: 1 / 3.0, initialTokens: 0,
             baseDomainDelay: TimeSpan.Zero, jitterSeconds: 0);
 
         await AssertCancelledWaitFreesTheSlot(limiter);

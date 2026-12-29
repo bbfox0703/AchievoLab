@@ -14,14 +14,14 @@ A 64-bit Steam achievement management GUI built with Avalonia 12 and .NET 10. Ru
 - Automatic dark/light mode support following Windows system theme and accent color.
 - CDN load balancing with real-time statistics display for optimized image downloads.
 - Image failure tracking with exponential backoff to avoid repeated failed requests.
-- Achievement and statistics changes are staged first and written only after a confirmation that lists every change (RunGame).
+- Achievement and statistics changes are staged first. **Store** writes them after a confirmation that lists every change (RunGame).
 - Scheduled achievement unlocks, accurate to 0.1 second and retried if Steam does not respond (RunGame).
 - Protection against unlocking an "unlock all achievements" achievement before all the others (RunGame).
 - Optional small mouse movements while the RunGame window is in the foreground, meant to keep you from being marked as idle during long timers.
 
 ## Technical Notes
 - Built with .NET 10 and Avalonia 12, published as self-contained Native AOT executables (x64 only).
-- Writes a log per application and day to `%LocalAppData%\AchievoLab\logs`, kept for 7 days.
+- Writes a log per application and day to `%LocalAppData%\AchievoLab\logs`, and keeps the last 7 per application.
 - Interfaces with Steamworks by loading `steamclient64.dll` directly.
 - Caches global game data and cover images on disk for faster subsequent launches.
 - Cross-process file locking ensures safe concurrent access to shared data files.
@@ -31,13 +31,13 @@ A 64-bit Steam achievement management GUI built with Avalonia 12 and .NET 10. Ru
 - 64-bit Windows and the Steam client, running and logged in (AnSAM and RunGame).
 - No runtime has to be installed: the released files contain everything they need.
 
-Download the zip from the [Releases](https://github.com/bbfox0703/AchievoLab/releases) page and extract it. Keep the three folders next to each other, because AnSAM starts RunGame from the folder beside it.
+Download the zip from the [Releases](https://github.com/bbfox0703/AchievoLab/releases) page and extract it. Keep the three folders next to each other, because AnSAM and MyOwnGames start RunGame from the folder beside them.
 
 ## Program List
 1. **./AnSAM/AnSAM.exe**  
    The main GUI interface.
 2. **./RunGame/RunGame.exe**  
-   Invoked by *AnSAM.exe* when a game cover is double-clicked. Used to manage achievements for the selected game.
+   Started by AnSAM or MyOwnGames when a game is double-clicked. Used to manage achievements for the selected game.
 3. **./MyOwnGames/MyOwnGames.exe**
    Retrieves your owned game data from the Steam Web API.
    Note: This process may take some time. The Steam API may temporarily block your key if requests are made too frequently.
@@ -96,7 +96,7 @@ All cache data is stored in `%LocalAppData%\AchievoLab\`. To backup or transfer 
 
 ```
 %LocalAppData%\AchievoLab\
-  settings.json                # Theme and window positions
+  settings.json                # Theme, window positions and other choices
   cache\
     games.xml                  # Global game list
     usergames.xml              # Games you own, as found by AnSAM

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -103,7 +104,7 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
                 .Elements("Language")
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "japanese");
-            languageElement?.SetAttributeValue("LastFailed", elevenMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss"));
+            languageElement?.SetAttributeValue("LastFailed", elevenMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
             doc.Save(tracker.GetXmlFilePath());
 
             Assert.False(tracker.ShouldSkipDownload(appId, "japanese")); // 11 分鐘前失敗，已超過 10 分鐘
@@ -119,7 +120,7 @@ public class ImageFailureTrackingServiceTests
                 .FirstOrDefault(g => (int?)g.Attribute("AppId") == appId)?
                 .Elements("Language")
                 .FirstOrDefault(l => l.Attribute("Code")?.Value == "japanese");
-            languageElement?.SetAttributeValue("LastFailed", twentyFiveMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss"));
+            languageElement?.SetAttributeValue("LastFailed", twentyFiveMinutesAgo.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
             doc.Save(tracker.GetXmlFilePath());
 
             Assert.False(tracker.ShouldSkipDownload(appId, "japanese")); // 25 分鐘前失敗，已超過 20 分鐘
@@ -189,7 +190,7 @@ public class ImageFailureTrackingServiceTests
                     new XAttribute("GameName", "OldStyleGame"),
                     new XElement("Language",
                         new XAttribute("Code", "english"),
-                        new XAttribute("LastFailed", DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss"))))));
+                        new XAttribute("LastFailed", DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture))))));
             doc.Save(tracker.GetXmlFilePath());
 
             // Should default to 0 failure count, which means 5 minute backoff
@@ -224,11 +225,11 @@ public class ImageFailureTrackingServiceTests
                 new XElement("Game", new XAttribute("AppId", 1),
                     new XElement("Language",
                         new XAttribute("Code", "english"),
-                        new XAttribute("LastFailed", DateTime.UtcNow.AddMinutes(-minutesAgo).ToString("yyyy-MM-ddTHH:mm:ssZ")),
+                        new XAttribute("LastFailed", DateTime.UtcNow.AddMinutes(-minutesAgo).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture)),
                         new XAttribute("FailureCount", failureCount))))).Save(tracker.GetXmlFilePath());
 
-            // 59 would overflow a 32-bit shift
-            foreach (int count in new[] { 12, 30, 59 })
+            // Without the cap, 5 * (1 << count) turns negative for 29, 31 and 61, and is 5 again for 32
+            foreach (int count in new[] { 12, 29, 31, 32, 61 })
             {
                 Write(count, 20480 - 5);
                 Assert.True(tracker.ShouldSkipDownload(1));

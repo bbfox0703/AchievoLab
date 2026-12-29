@@ -184,13 +184,17 @@ namespace CommonUtilities.Tests
             {
                 Assert.True(held.IsAcquired);
 
-                await using var refused = await second.AcquireHandleAsync(TimeSpan.Zero, TestContext.Current.CancellationToken);
-                Assert.False(refused.IsAcquired);
+                await using (var refused = await second.AcquireHandleAsync(TimeSpan.Zero, TestContext.Current.CancellationToken))
+                {
+                    Assert.False(refused.IsAcquired);
+                }
+
+                // Disposing the refused handle has not released someone else's lock
+                Assert.False(second.TryAcquire(TimeSpan.Zero));
             }
 
-            // Disposing the refused handle must not have released someone else's lock, and
-            // disposing the held one must have released its own.
-            using var next = second.AcquireHandle(TimeSpan.Zero);
+            // Disposing the held one has released its own
+            using var next = second.AcquireHandle(TimeSpan.FromSeconds(5));
             Assert.True(next.IsAcquired);
         }
 

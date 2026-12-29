@@ -6,11 +6,11 @@
 
 The solution uses **process isolation** for stability:
 
-- **AnSAM**: Lightweight game browser that only queries game ownership via `ISteamClient018` and `ISteamApps008`. Does not load achievement/stats data.
+- **AnSAM**: Lightweight game browser that, through `ISteamClient018`, only queries which games are owned (`ISteamApps008`) and their names (`ISteamApps001`). Does not load achievement/stats data.
 - **RunGame**: Per-game process spawned via `Process.Start()`. Loads achievement schemas from `UserGameStatsSchema_{gameId}.bin` files and uses `ISteamUserStats013` for editing. If this crashes, it doesn't affect the main AnSAM window.
-- **MyOwnGames**: Completely independent tool using Steam Web API (HTTP REST), not the Steamworks DLL.
+- **MyOwnGames**: Uses the Steam Web API (HTTP REST), not the Steamworks DLL. It works without AnSAM and shares its game titles with it.
 
-The published folders stay side by side, because AnSAM starts `..\RunGame\RunGame.exe`.
+The published folders stay side by side, because AnSAM and MyOwnGames start `..\RunGame\RunGame.exe`.
 
 ## Steamworks Integration (steamclient64.dll)
 
@@ -23,7 +23,7 @@ Both AnSAM and RunGame directly load `steamclient64.dll` via P/Invoke:
    - Connect user: `ConnectToGlobalUser(pipe)`
    - Get interfaces: `GetISteamApps()`, `GetISteamUserStats()`, etc.
    - Call interface methods through vtable function pointers (`UnmanagedFunctionPointer`, ThisCall), because steamclient64 exposes C++ vtables rather than COM or a flat C API
-   - Strings are marshalled as UTF-8 and native `bool` as one byte
+   - Achievement and statistic ids and all returned text are marshalled as UTF-8, native `bool` as one byte
 
 3. **One user stats version**: RunGame accepts only `ISteamUserStats013`. Versions 012 and 011 have the same methods one vtable slot further on, so binding them with these slots would swap lock and unlock. Without 013, `UnavailableSteamClient` stands in and every call fails cleanly.
 
@@ -38,15 +38,15 @@ Everything is stored under `%LOCALAPPDATA%\AchievoLab\`:
 | Path | Written by | Content |
 |---|---|---|
 | `cache\games.xml` | AnSAM | Global list of games with achievements |
-| `cache\usergames.xml` | AnSAM | The games on that list that the user owns |
+| `cache\usergames.xml` | AnSAM | Owned games AnSAM has found: from `games.xml`, `steam_games.xml`, earlier runs and Launch by App ID |
 | `cache\steam_games.xml` | MyOwnGames | Owned games with localized names |
 | `cache\games_image_failed_log.xml` | AnSAM, MyOwnGames | Failed cover downloads per app and language |
 | `ImageCache\{language}\` | AnSAM, MyOwnGames | Covers |
 | `Achievement_IconCache\{appId}\` | RunGame | Achievement icons |
-| `settings.json` | all | Theme, window placement |
-| `logs\` | all | One log per app and day, 7 days kept |
+| `settings.json` | all | Theme, window placement, AnSAM's language, RunGame's completionist protection |
+| `logs\` | all | One log per app and day, the last 7 files per app are kept |
 
-The XML files are shared between processes and written under a `CrossProcessFileLock` (`<file>.lock`), to a temporary file that then replaces the original. `settings.json` is guarded by a named mutex and re-read before each save, so the apps don't revert each other's keys.
+The XML files are shared between processes and written to a temporary file that then replaces the original. All except `games.xml` are also guarded by a `CrossProcessFileLock` (`<file>.lock`), because they are updated rather than replaced as a whole. `settings.json` is guarded by a named mutex and re-read before each save, so the apps don't revert each other's keys.
 
 **Game list** (`GameListService`): a cached `games.xml` younger than 30 minutes, else a download from `https://gib.me/sam/games.xml` (given up after 30 s without data), else the expired cache, else the built-in `Assets/games.xml`. A reply that is not XML or lists no games counts as a failed download. `GameCacheService` merges the result with `usergames.xml` and `steam_games.xml` and asks Steam which of the games are owned.
 
@@ -63,7 +63,7 @@ The XML files are shared between processes and written under a `CrossProcessFile
 - 10 concurrent requests in `SharedImageService`, 4 concurrent downloads in `GameImageCache`, 4 per domain in `DomainRateLimiter` (token bucket)
 - A CDN that answers 429 or 403 is left alone for 5–60 minutes (`CdnLoadBalancer`)
 - `StoreApiThrottle` spaces Store API calls by 250 ms and pauses them for 5–60 minutes after a 429 or 403
-- MyOwnGames uses `RateLimiterService` for the Steam Web API and the Store API's names, configurable in `appsettings.json`. A 429 from the Web API blocks it for 30 minutes.
+- MyOwnGames uses `RateLimiterService` for the Steam Web API and the Store API's names, configurable in `appsettings.json`. A 429 from either API stops both for 30 minutes.
 
 ## CommonUtilities Shared Library
 
@@ -80,13 +80,13 @@ The XML files are shared between processes and written under a `CrossProcessFile
 
 ## Achievement/Stats Editing Flow (RunGame)
 
-When the user double-clicks a game in AnSAM, it starts `RunGame.exe <appId>`, and RunGame:
+When the user double-clicks a game in AnSAM or MyOwnGames, the app starts `RunGame.exe <appId>`, and RunGame:
 
 1. Creates `SteamGameClient`: Steam is running, a user is logged in (Steam ID != 0), and `ISteamUtils.GetAppId()` matches
 2. Loads `%STEAM%/appcache/stats/UserGameStatsSchema_{appId}.bin` (binary VDF, `KeyValue`) in the selected language, falling back to English and then the raw id. A failed reload keeps the previous definitions, so protection data is never lost.
 3. Requests the current stats, waits for `UserStatsReceived` and fills the lists
 
-Ticking a checkbox only **stages** a change (`DesiredAchieved` against `IsAchieved`). A refresh keeps staged edits whose Steam value has not changed (`StagedEdits`).
+Ticking a checkbox only **stages** a change (`DesiredAchieved` against `IsAchieved`). Changing the language keeps staged edits whose Steam value has not changed (`StagedEdits`). Refresh, and the reload after a Store, discard them; only the ticks of scheduled achievements are restored.
 
 **Store** goes through three steps:
 
@@ -103,7 +103,7 @@ When the detector is unsure, it treats an achievement as a completionist: a need
 - A failed commit is retried after 5 s, doubling up to 300 s, 8 attempts in all (about 10 minutes). Then the schedule is given up with a message.
 - Lock order: the `StatsBatchWriter` lock first, then the timer's `_state`, never the reverse. Events are raised with no lock held.
 
-**Debug builds simulate writes**: they log the action and report success without calling Steam. Cascading (a statistic that unlocks achievements) exists in `GameStatsService` but is off, and nothing turns it on.
+**Debug builds simulate writes**: they log the action and report success without calling Steam. Cascading (unlocking an achievement also raises its statistic and unlocks others that need no more than that) exists in `GameStatsService` but is off, and nothing turns it on.
 
 ## Language Support
 
@@ -119,7 +119,7 @@ All three apps offer the 30 languages in `SteamLanguageResolver.SupportedLanguag
   2. Games without any cached cover: load the target language, falling back to English
   3. Games showing a cached English cover: try to upgrade it to the target language
 
-No game is loaded in both pass 2 and pass 3. Each tile remembers the language of its cover, so a late English image never replaces a better one.
+No game is loaded in both pass 2 and pass 3. A cover that arrives after the language has changed again is dropped. MyOwnGames also remembers the language of each cover (`GameEntry.TrySetCover`), so a late English image never replaces a better one.
 
 ## MyOwnGames Scan
 

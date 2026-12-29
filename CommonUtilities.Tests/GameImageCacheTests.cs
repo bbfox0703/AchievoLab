@@ -345,7 +345,7 @@ public class GameImageCacheTests : IDisposable
         var doc = XDocument.Load(_tracker.GetXmlFilePath());
         var game = doc.Root?.Elements("Game").FirstOrDefault(g => (int?)g.Attribute("AppId") == id);
         var lang = game?.Elements("Language").FirstOrDefault(l => l.Attribute("Code")?.Value == language);
-        lang?.SetAttributeValue("LastFailed", DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss"));
+        lang?.SetAttributeValue("LastFailed", DateTime.Now.AddDays(-20).ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
         doc.Save(_tracker.GetXmlFilePath());
 
         using var listener2 = new HttpListener();
