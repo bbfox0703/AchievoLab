@@ -26,7 +26,7 @@ namespace CommonUtilities
         /// <example>
         /// Returns strings like:
         /// - "CDN: CF:3 Steam:2 (95%)" - Normal operation
-        /// - "CDN: CF:5??Steam:1 (60%)" - Cloudflare blocked/degraded
+        /// - "CDN: CF:5🚫 Steam:1 (60%)" - Cloudflare blocked/degraded
         /// - "CDN OK (100%)" - All good but no active connections
         /// - "" - No stats available
         /// </example>

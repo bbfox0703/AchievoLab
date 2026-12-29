@@ -1,291 +1,96 @@
-# AchievoLab - To-Do List
+# AchievoLab 待辦事項
 
-## 最近更新 (2026-01-01)
+所有待辦事項只記錄在這個檔案。其他文件只放連結，不另列清單；程式碼裡也不留 `TODO` / `FIXME` 註解。
 
-### ✅ 已完成項目
+## 整理記錄
 
-#### 1. ✅ BitmapImage 記憶體洩漏修正
-**位置：** `AnSAM/MainWindow.xaml.cs:942-967`
-**修正：** 在 CoverPath setter 中清除舊 BitmapImage 參照
-**狀態：** 已完成
+| 日期 | 涵蓋到的 commit | 範圍 |
+|---|---|---|
+| 2026-12-29 | `5c1be52` | 全部程式碼 review、NuGet、測試、全部文件。舊版 TODO 的項目逐一核對後，有效的留在下面，其餘已結案 |
 
-#### 2. ✅ CDN 負載均衡器實作
-**位置：** `CommonUtilities/CdnLoadBalancer.cs` (新檔案)
-**功能：**
-- 智能 CDN 選擇（CloudFlare > Steam > Akamai）
-- 自動追蹤每個 CDN 的並發數和成功率
-- 429/403 自動阻擋機制（5 分鐘）
-- 選擇最少忙碌的 CDN
-**測試：** 10 個單元測試全部通過
-**狀態：** 已完成並整合到 SharedImageService
+**下次整理時不必重掃整個 repo**，只看上次之後的變更：
 
-#### 3. ✅ HTTP 429/403 監控與處理
-**位置：** `SharedImageService.cs:593-602`, `GameImageCache.cs:402-406`
-**功能：**
-- 偵測 HTTP 429 (Too Many Requests) 和 403 (Forbidden)
-- 自動將該 CDN 標記為已阻擋（5 分鐘）
-- 切換到其他可用 CDN
-**狀態：** 已完成
-
-#### 4. ✅ 語系圖片快取重複修正
-**位置：** `CommonUtilities/GameImageCache.cs`
-**修正：**
-- 移除英文圖片複製到語系資料夾的機制
-- 新增 `CleanupDuplicatedEnglishImages()` 清理方法
-- 修正重試機制失效問題
-**預期效果：** 節省 100-500 MB 磁碟空間
-**文件：** `docs/LANGUAGE_CACHE_FIX_SUMMARY.md`
-**狀態：** 已完成
-
-#### 5. ✅ AnSAM 啟動時執行快取清理
-**位置：** `AnSAM/MainWindow.xaml.cs:366-380`
-**功能：** 首次啟動時在背景執行 CleanupDuplicatedEnglishImages
-**狀態：** 已完成
-
-#### 6. ✅ CDN 統計顯示
-**位置：** `AnSAM/MainWindow.xaml`, `AnSAM/MainWindow.xaml.cs:410-464`
-**功能：**
-- 每 2 秒更新 CDN 統計資料
-- 顯示格式：`CDN: CF:4 Steam:2 (98%)`
-- 顯示阻擋警告：`CF:2⚠`
-- 顯示整體成功率
-**狀態：** 已完成
-
-#### 7. ✅ 關鍵字搜尋欄位加寬
-**位置：** `AnSAM/MainWindow.xaml:21`
-**修改：** Width 從 280 → 336 (+20%)
-**狀態：** 已完成
-
-#### 8. ✅ CDN 並發限制調整
-**修改：**
-- CdnLoadBalancer: `maxConcurrentPerDomain: 2 → 4`
-- DomainRateLimiter: `maxConcurrentRequestsPerDomain: 2 → 4`
-**效果：** 理論上 3 個 CDN × 4 並發 = 最多 12 個同時下載
-**狀態：** 已完成
-
----
-
-## 🔴 高優先級 - 待修正問題
-
-### 1. ⚠️ CdnLoadBalancer 競態條件
-**問題：** CDN 選擇和計數遞增之間存在競態條件
-**現象：** 可能看到單一 CDN 顯示超過限制數字（例如顯示 7 但限制是 4）
-**影響：**
-- 顯示數字不準確（短暫峰值）
-- DomainRateLimiter 仍會正確限制實際連線數
-
-**解決方案選項：**
-```csharp
-// 選項 A: 在 CdnLoadBalancer 中加入 Semaphore（複雜）
-private readonly ConcurrentDictionary<string, SemaphoreSlim> _domainSemaphores;
-
-// 選項 B: 加入 lock 確保選擇+遞增的原子性（簡單）
-private readonly object _selectionLock = new();
-public string SelectBestCdn(List<string> cdnUrls)
-{
-    lock (_selectionLock)
-    {
-        // ... 選擇邏輯 ...
-        IncrementActiveRequests(selectedDomain);
-        return selectedUrl;
-    }
-}
-
-// 選項 C: 接受競態條件，僅用於監控（當前狀態）
-// DomainRateLimiter 已經在 GameImageCache 層正確限制
+```powershell
+git log --oneline 5c1be52..HEAD
+git diff 5c1be52..HEAD --stat
 ```
 
-**建議：** 選項 C（監控用途）或選項 B（精確計數）
-**優先級：** 中 - 不影響實際功能，僅影響顯示準確性
+整理完在上表加一列，並把上面指令裡的 commit 換成新的。已完成的項目直接刪除（歷史看 `git log`）；決定不做的移到「已確認、決定不修」並寫下原因。
 
----
+## 索引
 
-## 🟡 中優先級 - 效能優化
+| ID | 項目 | 類型 | 優先 |
+|---|---|---|---|
+| [V-1](#v-1-實機操作確認) | 實機操作確認 | 驗證 | 高 |
+| [V-2](#v-2-auto-mouse-是否真的防止閒置) | Auto Mouse 是否真的防止閒置 | 驗證 | 中 |
+| [T-1](#t-1-ratelimiter-有三個設定沒有作用) | `RateLimiter` 有三個設定沒有作用 | 清理 | 中 |
+| [T-2](#t-2-封面下載的實際並發上限是-4) | 封面下載的實際並發上限是 4 | 效能 | 低 |
+| [T-3](#t-3-winui-時期的封裝檔) | WinUI 時期的封裝檔 | 清理 | 低 |
+| [T-4](#t-4-launch-game-的-uri--exe-分支沒有資料來源) | Launch Game 的 URI / exe 分支沒有資料來源 | 功能 | 低 |
+| [T-5](#t-5-readme-截圖過時) | README 截圖過時 | 文件 | 低 |
+| [T-6](#t-6-升級到-net-11) | 升級到 .NET 11 | 升級 | 低 |
 
-### 2. SharedImageService._pendingRequests 自動清理
-**位置：** `CommonUtilities/SharedImageService.cs:93-105`
-**問題：** `CleanupStaleRequests()` 方法存在但從未被自動調用
-**影響：** 長時間運行後，字典中可能累積已完成的 Task
-**建議實作：**
-```csharp
-public async Task<string?> GetGameImageAsync(int appId, string language)
-{
-    // 定期清理（例如每 100 次請求）
-    if (_requestCount++ % 100 == 0)
-    {
-        CleanupStaleRequests();
-    }
-    // ...
-}
-```
-**優先級：** 中
+## 需要人工驗證
 
-### 3. 語言切換批次大小優化
-**位置：** `AnSAM/MainWindow.xaml.cs:845`
-**當前：** `batchSize = 3, delay = 30ms`
-**建議：**
-- `batchSize = 5-8` (從 3 增加到 5-8)
-- `delay = 20ms` (從 30ms 減少到 20ms)
-**理由：** 現在有 CDN 負載均衡，可以更激進地批次載入
-**優先級：** 中
+自動測試與 Native AOT 發佈都已通過，但 2026-12-29 的修正沒有實際開啟過視窗（會用到真實的 Steam 帳號與資料）。
 
-### 4. 增加 SharedImageService 最大並發數
-**位置：** `SharedImageService.cs:26`
-**當前：** `MAX_CONCURRENT_DOWNLOADS = 10`
-**建議：** 增加到 15-20
-**理由：**
-- 現在有 3 個 CDN，每個限制 4 並發 = 理論上 12 個
-- 加上等待和切換，15-20 個 slot 更合理
-**風險：** 需要監控 HTTP 429/403 錯誤率
-**優先級：** 中
+### V-1 實機操作確認
 
----
+用 Release 版各試一次：
 
-## 🟢 低優先級 - 未來改進
+- 三個程式：關閉再開，視窗回到原位；標題列與工作列有圖示。
+- AnSAM：切換語言時封面與標題會跟著換；搜尋中切換語言，清除搜尋後其他遊戲也是新語言；Launch by App ID。
+- RunGame：Store 的確認視窗列出成就與統計值；排程解鎖後圖示變成彩色；視窗縮小時清單可以水平捲動；同時編輯統計值與成就再 Store。
+- MyOwnGames：掃描中途停止、關閉視窗後，已取得的名稱仍在；輸入另一個 SteamID 時，舊清單會改名備份。
 
-### 5. CDN 優先級動態調整
-**構想：** 根據成功率動態調整 CDN 優先級
-```csharp
-// 如果 CloudFlare 成功率 < 80%，降低優先級
-// 如果 Steam CDN 成功率 > 95%，提升優先級
-```
-**優先級：** 低
+### V-2 Auto Mouse 是否真的防止閒置
 
-### 6. 圖片快取過期策略改進
-**當前：** 固定 30 天 TTL
-**建議：**
-- 熱門遊戲圖片：60 天
-- 冷門遊戲圖片：15 天
-- 根據存取頻率動態調整
-**優先級：** 低
+`RunGame/Services/MouseMoverService.cs` 改用 `SendInput`。Steam 或遊戲是否因此不判定為閒置，還沒有實測。
 
-### 7. 支援 WebP 格式
-**位置：** `GameImageCache.cs:399`
-**當前：** 已經在 Accept header 中包含 WebP
-**改進：** 主動偵測並優先使用 WebP（檔案更小）
-**優先級：** 低
+## 待辦
 
-### 8. 並發下載進度顯示
-**構想：** 在狀態列顯示「正在下載：8/12」
-**位置：** `MainWindow.xaml.cs` StatusExtra
-**優先級：** 低
+### T-1 RateLimiter 有三個設定沒有作用
 
----
+`MyOwnGames/appsettings.json` 的 `MaxCallsPerMinute`、`JitterMinSeconds`、`JitterMaxSeconds` 會被讀取，但 `SteamApiService` 只呼叫 `WaitSteamAsync`，所以只有 `Steam*` 三個設定有效。可以移除 `RateLimiterService.WaitAsync` 與這三個設定。
 
-## 測試計畫
+### T-2 封面下載的實際並發上限是 4
 
-### ✅ 已完成測試
-- [x] CDN 負載均衡器單元測試（10 個測試全部通過）
-- [x] 編譯測試（0 警告，0 錯誤）
+`SharedImageService` 允許 10 個同時下載，但它建立的 `GameImageCache` 沿用預設 `maxConcurrency: 4`，所以三個 CDN 加起來最多 4 個。舊 TODO 建議把 10 調高，那不會有任何效果；要調的是後者。調整前先量測首次載入時間與 429/403 的比例。
 
-### 🔲 待執行測試
+### T-3 WinUI 時期的封裝檔
 
-#### 整合測試
-1. **CDN 切換測試**
-   - 模擬 CloudFlare 被阻擋，確認切換到 Steam CDN
-   - 5 分鐘後確認 CloudFlare 解除阻擋
+`AnSAM/Package.appxmanifest`、`MyOwnGames/Package.appxmanifest` 與兩個專案 `Properties/launchSettings.json` 裡的 `MsixPackage` profile，都是 MSIX 封裝用的，目前的 csproj 不使用。確定不再出 MSIX 就可以刪除。
 
-2. **並發壓力測試**
-   - 清空快取
-   - 載入 100+ 遊戲
-   - 監控：
-     - CDN 統計顯示是否正確
-     - 實際並發數是否符合限制
-     - 429/403 錯誤率
+### T-4 Launch Game 的 URI / exe 分支沒有資料來源
 
-3. **語言切換測試**
-   - 清空快取
-   - 切換語言：英文 → 繁中 → 日文 → 韓文
-   - 確認：
-     - 圖片正確顯示
-     - 沒有重複下載
-     - 清理功能正常運作
+`GameCacheService` 建立 `SteamAppData` 時只填 AppID 與名稱，`UriScheme`、`ExePath`、`Arguments` 永遠是空的，所以 Launch Game 一律走 `steam://run/<id>`。二選一：從 Steam 取得這些資料，或把 `LaunchTargetResolver` 簡化成只有 Steam 這條路。
 
-4. **快取清理測試**
-   - 檢查啟動 log，確認清理執行
-   - 手動檢查語系資料夾，確認重複檔案已移除
-   - 計算節省的磁碟空間
+### T-5 README 截圖過時
 
-#### 記憶體測試
-1. **長時間運行測試**
-   - 運行 AnSAM 1 小時
-   - 重複切換語言、滾動遊戲列表
-   - 使用 Visual Studio Memory Profiler 檢查記憶體趨勢
+`docs/images/` 的截圖是 2025-08 的 WinUI 版，現在的介面是 Avalonia，工具列已經不同。
 
-2. **BitmapImage 洩漏驗證**
-   - 切換語言 20 次
-   - 確認舊的 BitmapImage 被 GC 回收
+### T-6 升級到 .NET 11
 
----
+專案留在 .NET 10，所以 `Microsoft.Extensions.*`、`System.Threading.RateLimiting`、`Microsoft.Bcl.AsyncInterfaces` 停在 10.0.x，沒有升到 11.0.x。要升 `TargetFramework` 時再一起處理。
 
-## 效能基準
+## 已確認、決定不修
 
-### 理論值
-- **最大並發下載：** 12 個（3 CDN × 4）
-- **單一 CDN 限制：** 4 個
-- **整體並發限制：** 10 個（SharedImageService）← **建議增加**
+列在這裡是為了下次不用再查一次。
 
-### 實際觀測值（待測試）
-- **首次載入 100 遊戲耗時：** _待測量_
-- **語言切換耗時：** _待測量_
-- **CDN 分布：** _待觀測_
-- **429/403 錯誤率：** _待監控_
+| 項目 | 原因 |
+|---|---|
+| CDN 的「選擇」與「計數」不是同一個 atomic 動作，狀態列的數字可能短暫超過上限 | 只影響顯示；實際連線數由 `DomainRateLimiter` 限制 |
+| 快取的圖片永不過期 | 刻意的設計，過期會大量增加對 Steam CDN 的下載 |
+| 語言資料夾裡可能有英文圖片 | Steam 對沒有在地化封面的遊戲就是回傳英文圖 |
+| 依成功率動態調整 CDN 優先順序、主動選用 WebP | 失敗的 CDN 已會暫時封鎖並換下一個；檔案格式由 CDN 網址決定 |
+| Steam client 沒有 `ISteamUserStats013` 時 RunGame 不能用 | 舊版介面的 vtable 位置不同，硬用會把鎖定與解鎖對調 |
+| RunGame 關閉時，若排程寫入在 Steam 端卡住超過 2 秒，就不再等它 | 不等的話視窗會關不掉；正常寫入遠低於 2 秒 |
+| Cascading（統計值達標時自動解鎖成就）預設關閉 | 實驗性功能，只寫死支援一款遊戲（AppID 1295480），可能解鎖到使用者沒選的成就 |
 
----
+## 文件索引
 
-## 文件更新記錄
-
-### 新增文件
-- `CLAUDE.md` - Claude Code 指南
-- `docs/CONCURRENCY_ANALYSIS.md` - 並發問題分析
-- `docs/CDN_FAILOVER_IMPLEMENTATION.md` - CDN 切換實作指南
-- `docs/LANGUAGE_IMAGE_CACHE_ANALYSIS.md` - 語系快取問題分析
-- `docs/LANGUAGE_CACHE_FIX_SUMMARY.md` - 語系快取修正總結
-
-### 新增程式碼
-- `CommonUtilities/CdnLoadBalancer.cs` - CDN 負載均衡器
-- `CommonUtilities.Tests/CdnLoadBalancerTests.cs` - 單元測試
-
----
-
-## 版本歷史
-
-### 2026-01-01 (當前)
-- ✅ 修正 BitmapImage 記憶體洩漏
-- ✅ 實作 CDN 負載均衡器
-- ✅ 新增 HTTP 429/403 處理機制
-- ✅ 修正語系圖片快取重複問題
-- ✅ 新增啟動時自動清理功能
-- ✅ 新增 CDN 統計即時顯示
-- ✅ 調整 CDN 並發限制 (2→4)
-- ✅ 加寬關鍵字搜尋欄位 (+20%)
-
----
-
-## 下次工作建議
-
-### 優先順序排序
-
-**立即執行（本週）：**
-1. 執行並發壓力測試，驗證 CDN 負載均衡效果
-2. 執行快取清理測試，確認磁碟空間節省
-3. 監控 429/403 錯誤率
-
-**短期（1-2 週）：**
-1. 增加 SharedImageService MAX_CONCURRENT_DOWNLOADS (10→15)
-2. 實作 _pendingRequests 自動清理
-3. 優化語言切換批次大小
-
-**長期（1 個月+）：**
-1. 修正 CdnLoadBalancer 競態條件（如果影響嚴重）
-2. 實作動態 CDN 優先級調整
-3. 改進快取過期策略
-
----
-
-## 聯絡與反饋
-
-如發現問題或有改進建議，請：
-1. 檢查 DebugLogger 輸出
-2. 查看 `docs/` 目錄中的相關分析文件
-3. 參考本 TODO.md 的測試計畫
+- [README.md](README.md)：使用者說明
+- [CLAUDE.md](CLAUDE.md)：建置、測試、發佈指令
+- [docs/architecture.md](docs/architecture.md)：系統架構、快取、RunGame 寫入流程
+- [docs/development-guide.md](docs/development-guide.md)：實作規範、測試寫法、套件升級注意事項
+- [docs/tip-delete-reserved-filename.md](docs/tip-delete-reserved-filename.md)：刪除 `NUL` 等保留檔名

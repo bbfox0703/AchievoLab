@@ -7,7 +7,7 @@ namespace CommonUtilities
 {
     /// <summary>
     /// Rate limiter that throttles requests per-domain with a base delay plus jitter and
-    /// globally using a token bucket. Also enforces single concurrent request per domain.
+    /// globally using a token bucket. Also limits concurrent requests per domain.
     /// </summary>
     internal class DomainRateLimiter : IDisposable
     {
@@ -60,7 +60,7 @@ namespace CommonUtilities
 
         /// <summary>
         /// Waits until a request is allowed for the given URI based on domain and global limits.
-        /// Also enforces single concurrent request per domain.
+        /// Also limits concurrent requests per domain.
         /// </summary>
         public async Task WaitAsync(Uri uri, CancellationToken cancellationToken)
         {

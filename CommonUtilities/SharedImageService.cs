@@ -47,7 +47,7 @@ namespace CommonUtilities
 
         // Concurrency limiter to prevent resource exhaustion
         private const int MAX_CONCURRENT_DOWNLOADS = 10;
-        private const int MAX_PENDING_QUEUE_SIZE = 50; // Aggressively reduced from 100 to prevent WinUI 3 native crash
+        private const int MAX_PENDING_QUEUE_SIZE = 50;
         private readonly SemaphoreSlim _downloadSemaphore = new(MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_DOWNLOADS);
 
         // CDN load balancer for intelligent CDN selection
@@ -179,7 +179,7 @@ namespace CommonUtilities
         /// Removes completed, cancelled, or faulted requests from the pending requests dictionary.
         /// </summary>
         /// <remarks>
-        /// This method is called automatically every 50 requests and during language switches to prevent memory leaks.
+        /// This method is called automatically every 20 requests and during language switches to prevent memory leaks.
         /// Stale requests are identified by checking their task completion status.
         /// </remarks>
         public void CleanupStaleRequests()

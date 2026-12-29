@@ -69,12 +69,12 @@
 
   <!-- Output Directory Configuration -->
   <PropertyGroup Condition="'$(Configuration)'=='Debug'">
-    <OutputPath>..\output\Debug\$(Platform)\$(TargetFramework)\AnSAM\</OutputPath>
+    <OutputPath>..\output\Debug\x64\$(TargetFramework)\AnSAM\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
-    <OutputPath>..\output\Release\$(Platform)\$(TargetFramework)\AnSAM\</OutputPath>
+    <OutputPath>..\output\Release\x64\$(TargetFramework)\AnSAM\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
   </PropertyGroup>

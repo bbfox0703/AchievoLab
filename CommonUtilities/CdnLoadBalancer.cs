@@ -94,7 +94,7 @@ namespace CommonUtilities
                 return best.Url;
             }
 
-            // If all CDNs are unavailable, select the one that will recover soonest
+            // If all CDNs are unavailable, fall back to the least busy unblocked one, or the first URL
             var leastBusy = candidates
                 .Where(x => x != null && !x.IsBlocked)
                 .OrderBy(x => x!.ActiveCount)

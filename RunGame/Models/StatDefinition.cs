@@ -24,7 +24,7 @@ namespace RunGame.Models
 
         /// <summary>
         /// Gets or sets the permission flags for this statistic.
-        /// Non-zero values indicate protected stats that cannot be modified by the user.
+        /// Values with bit 1 or 2 set (permission & 3) indicate protected stats that cannot be modified by the user.
         /// </summary>
         public int Permission { get; set; }
 

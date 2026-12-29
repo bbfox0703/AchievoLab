@@ -55,8 +55,8 @@ namespace CommonUtilities
         }
 
         /// <summary>
-        /// Ensures appsettings.json exists with all required parameters.
-        /// If the file doesn't exist or is incomplete, creates/updates it with defaults.
+        /// Ensures appsettings.json exists and is valid JSON.
+        /// If the file doesn't exist or can't be parsed, it is created from the defaults.
         /// </summary>
         /// <param name="appName">The application name for logging identification.</param>
         /// <param name="defaultConfiguration">The default configuration JSON string from DefaultConfigurations class.</param>

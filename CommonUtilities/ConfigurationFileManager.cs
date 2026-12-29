@@ -7,7 +7,7 @@ namespace CommonUtilities
 {
     /// <summary>
     /// Manages application configuration files (appsettings.json).
-    /// Ensures configuration files exist with all required parameters and comments.
+    /// Ensures configuration files exist and are valid JSON.
     /// </summary>
     public class ConfigurationFileManager
     {
@@ -28,7 +28,7 @@ namespace CommonUtilities
         /// <summary>
         /// Ensures the configuration file exists and is valid.
         /// If the file doesn't exist, creates it with default content.
-        /// If the file exists but is incomplete, backs it up and regenerates it.
+        /// If the file exists but is not valid JSON, backs it up and regenerates it.
         /// </summary>
         /// <returns>True if file was created or updated, false if it was already valid</returns>
         public bool EnsureConfigurationExists()
@@ -46,7 +46,7 @@ namespace CommonUtilities
                 // Validate existing file
                 if (!ValidateConfiguration())
                 {
-                    AppLogger.LogDebug($"ConfigurationFileManager: Config file at '{_configFilePath}' is incomplete or invalid");
+                    AppLogger.LogDebug($"ConfigurationFileManager: Config file at '{_configFilePath}' is invalid");
                     BackupAndRegenerate();
                     return true;
                 }

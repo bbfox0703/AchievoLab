@@ -7,7 +7,7 @@ namespace RunGame.Models
     /// <summary>
     /// Base class for runtime statistic information retrieved from Steam.
     /// Represents a stat's current value, original value, and validation constraints.
-    /// Implements INotifyPropertyChanged for WinUI 3 data binding.
+    /// Implements INotifyPropertyChanged for data binding.
     /// </summary>
     public abstract class StatInfo : INotifyPropertyChanged
     {

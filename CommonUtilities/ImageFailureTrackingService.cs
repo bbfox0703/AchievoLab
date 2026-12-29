@@ -97,7 +97,7 @@ namespace CommonUtilities
         /// </summary>
         /// <param name="appId">The Steam App ID</param>
         /// <param name="language">Language code (use "english" for default/general)</param>
-        /// <returns>True if we should skip download (recent failure within threshold days)</returns>
+        /// <returns>True if we should skip download (the back-off after the last failure has not passed yet)</returns>
         /// <summary>
         /// Runs a read-modify-write against the shared failure log while holding both the
         /// in-process lock and the cross-process file lock.

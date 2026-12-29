@@ -13,7 +13,7 @@ namespace CommonUtilities
 {
     /// <summary>
     /// Shared image cache that downloads and stores images on disk with
-    /// MIME validation, cache expiration, optional failure tracking, and
+    /// MIME validation, optional failure tracking, and
     /// per-domain/global throttling.
     /// </summary>
     public class GameImageCache : IDisposable
@@ -58,7 +58,7 @@ namespace CommonUtilities
         /// concurrency control, and optional failure tracking.
         /// </summary>
         /// <param name="baseCacheDir">The base directory where language-specific cache folders will be created (e.g., %LOCALAPPDATA%/AchievoLab/ImageCache).</param>
-        /// <param name="failureTracker">Optional service to track download failures per language to prevent retry storms. Implements 7-day failure tracking.</param>
+        /// <param name="failureTracker">Optional service to track download failures per language to prevent retry storms. Backs off exponentially.</param>
         /// <param name="maxConcurrency">Maximum number of concurrent downloads allowed across all domains (default: 4). This is the per-cache semaphore limit.</param>
         /// <param name="cacheDuration">Time-to-live for successfully cached images. Defaults to TimeSpan.MaxValue (never expire). Images are validated via MIME check on every access.</param>
         /// <param name="maxConcurrentRequestsPerDomain">Maximum concurrent requests allowed per domain to prevent overwhelming CDN servers (default: 2).</param>
@@ -86,7 +86,7 @@ namespace CommonUtilities
             Directory.CreateDirectory(_baseCacheDir);
             _failureTracker = failureTracker;
             _concurrency = new SemaphoreSlim(maxConcurrency);
-            // CHANGED: Successfully downloaded images never expire (was 30 days)
+            // Downloaded images never expire by default
             _cacheDuration = cacheDuration ?? TimeSpan.MaxValue;
 
             _rateLimiter = new DomainRateLimiter(maxConcurrentRequestsPerDomain, tokenBucketCapacity, fillRatePerSecond, initialTokens ?? tokenBucketCapacity, baseDomainDelay, jitterSeconds);
@@ -228,7 +228,7 @@ namespace CommonUtilities
         /// <param name="cacheKey">The cache key, typically the Steam AppID (e.g., "480").</param>
         /// <param name="uri">The CDN URL to download from if not cached.</param>
         /// <param name="language">The target language for the image (default: "english").</param>
-        /// <param name="failureId">Optional AppID for failure tracking. If provided and download fails, this ID will be tracked to prevent retry storms for 7 days.</param>
+        /// <param name="failureId">Optional AppID for failure tracking. If provided and download fails, this ID will be tracked so that retries back off.</param>
         /// <param name="cancellationToken">Cancellation token to abort the download operation.</param>
         /// <param name="checkEnglishFallback">If true and target language is not English, checks English cache before downloading (default: true).</param>
         /// <returns>An <see cref="ImageResult"/> containing the image path and whether it was downloaded. Empty path indicates failure.</returns>
