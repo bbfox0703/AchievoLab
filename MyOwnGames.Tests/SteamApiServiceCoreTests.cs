@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using CommonUtilities;
 using MyOwnGames;
 using MyOwnGames.Services;
 using Xunit;
@@ -15,6 +16,7 @@ namespace MyOwnGames.Tests
     /// Comprehensive tests for SteamApiService core API methods
     /// Tests constructor validation, GetOwnedGamesAsync, rate limiting, error handling, and disposal
     /// </summary>
+    [Collection("SteamApiRateLimitBlock")]
     public class SteamApiServiceCoreTests : IDisposable
     {
         private const string ValidApiKey = "0123456789abcdef0123456789abcdef";
@@ -27,7 +29,7 @@ namespace MyOwnGames.Tests
             // case that runs after it.
             SteamApiService.ResetRateLimitBlock();
 
-            // Create test rate limiter with no delays for fast tests
+            // The limiter enforces at least 5 seconds between calls, so skip over them
             _testRateLimiter = new RateLimiterService(new RateLimiterOptions
             {
                 MaxCallsPerMinute = 100,
@@ -36,7 +38,7 @@ namespace MyOwnGames.Tests
                 SteamMaxCallsPerMinute = 100,
                 SteamJitterMinSeconds = 0,
                 SteamJitterMaxSeconds = 0
-            });
+            }, new JumpingClock());
         }
 
         #region Constructor Validation Tests
@@ -262,25 +264,24 @@ namespace MyOwnGames.Tests
             using var httpClient = new HttpClient(handler);
             using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
 
-            var progressReports = new List<double>();
-            var progress = new Progress<double>(p => progressReports.Add(p));
+            var progress = new ProgressRecorder();
 
-            await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english",
-                onGameRetrieved: async game =>
-                {
-                    // Wait a bit to allow progress updates to propagate
-                    await Task.Delay(10);
-                },
-                progress: progress);
+            await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english", progress: progress);
 
-            // Give progress a moment to update
-            await Task.Delay(50);
-
+            var progressReports = progress.Reports;
             Assert.NotEmpty(progressReports);
             // Progress should include initial stages and reach 100
             Assert.True(progressReports.Count >= 2, $"Expected at least 2 progress reports, got {progressReports.Count}");
             Assert.Contains(progressReports, p => p >= 10 && p <= 35); // Early progress
             Assert.Contains(progressReports, p => p >= 60); // Late progress (games being processed)
+            Assert.Equal(100, progressReports[^1]);
+        }
+
+        private sealed class ProgressRecorder : IProgress<double>
+        {
+            public List<double> Reports { get; } = new();
+
+            public void Report(double value) => Reports.Add(value);
         }
 
         #endregion
@@ -355,7 +356,7 @@ namespace MyOwnGames.Tests
         public async Task GetOwnedGamesAsync_CancelledDuringExecution_ThrowsOperationCanceledException()
         {
             var handler = new MockSteamHttpHandler()
-                .WithDelayedResponse(ValidSteamId, 1000) // 1 second delay
+                .WithHangingResponse()
                 .WithOwnedGamesResponse(ValidSteamId, new[]
                 {
                     new OwnedGame { appid = 10, name = "Game1", playtime_forever = 0 }
@@ -367,14 +368,57 @@ namespace MyOwnGames.Tests
             var cts = new CancellationTokenSource();
             var task = service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english", cancellationToken: cts.Token);
 
-            // Cancel after a short delay to ensure request has started
-            await Task.Delay(50);
+            await handler.RequestStarted;
             cts.Cancel();
 
             // Cancellation propagates with its own type. It used to be wrapped in a plain
             // Exception by the catch-all, which meant the caller's catch (OperationCanceledException)
             // never matched and pressing Stop was reported to the user as a failure.
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+        }
+
+        /// <summary>
+        /// The last game is the interesting one: no further loop iteration notices the cancellation.
+        /// </summary>
+        [Fact]
+        public async Task GetOwnedGamesAsync_CancelledDuringLastLookup_DoesNotFinishAsComplete()
+        {
+            using var cts = new CancellationTokenSource();
+            var handler = new MockSteamHttpHandler()
+                .WithOwnedGamesResponse(ValidSteamId, new[] { new OwnedGame { appid = 10, name = "Game1" } })
+                .WithAppDetailsAction(10, () =>
+                {
+                    cts.Cancel();
+                    throw new OperationCanceledException(cts.Token);
+                });
+
+            using var httpClient = new HttpClient(handler);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+
+            var retrieved = 0;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetOwnedGamesAsync(ValidSteamId, "german",
+                _ =>
+                {
+                    retrieved++;
+                    return Task.CompletedTask;
+                },
+                cancellationToken: cts.Token));
+
+            Assert.Equal(0, retrieved);
+        }
+
+        [Fact]
+        public async Task GetOwnedGamesAsync_HttpTimeout_IsReportedAsAFailure()
+        {
+            using var httpClient = new HttpClient(new MockSteamHttpHandler().WithHangingResponse())
+            {
+                Timeout = TimeSpan.FromMilliseconds(1)
+            };
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+
+            var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
+
+            Assert.Contains("did not answer in time", ex.Message);
         }
 
         #endregion
@@ -399,6 +443,60 @@ namespace MyOwnGames.Tests
             var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english"));
             Assert.Contains("Steam API is currently blocked", ex2.Message);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.TooManyRequests)]
+        [InlineData(HttpStatusCode.Forbidden)]
+        public async Task GetOwnedGamesAsync_StoreRefusesLookup_StopsTheRunAndReportsIt(HttpStatusCode refusal)
+        {
+            var handler = new MockSteamHttpHandler()
+                .WithOwnedGamesResponse(ValidSteamId, new[]
+                {
+                    new OwnedGame { appid = 10, name = "Game1" },
+                    new OwnedGame { appid = 20, name = "Game2" }
+                })
+                .WithAppDetailsStatus(10, refusal)
+                .WithAppDetailsResponse(20, "german", "Spiel2");
+            var storeThrottle = new StoreApiThrottle(TimeSpan.Zero, new JumpingClock());
+
+            using var httpClient = new HttpClient(handler);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter, storeThrottle);
+
+            var retrieved = new List<SteamGame>();
+            var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId, "german",
+                game =>
+                {
+                    retrieved.Add(game);
+                    return Task.CompletedTask;
+                }));
+
+            Assert.Contains("refusing requests", ex.Message);
+            Assert.True(storeThrottle.IsBlocked);
+            Assert.False(Assert.Single(retrieved).LocalizedNameResolved);
+        }
+
+        [Fact]
+        public async Task GetOwnedGamesAsync_WebApiRefusal_DoesNotBlockTheStore()
+        {
+            var storeThrottle = new StoreApiThrottle(TimeSpan.Zero, new JumpingClock());
+            using var httpClient = new HttpClient(new MockSteamHttpHandler().WithRateLimitResponse());
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter, storeThrottle);
+
+            await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
+
+            Assert.False(storeThrottle.IsBlocked);
+        }
+
+        [Fact]
+        public async Task GetOwnedGamesAsync_429_KeepsItsStatusCode()
+        {
+            using var httpClient = new HttpClient(new MockSteamHttpHandler().WithRateLimitResponse());
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+
+            var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
+
+            Assert.Equal(HttpStatusCode.TooManyRequests, Assert.IsType<HttpRequestException>(ex.InnerException).StatusCode);
         }
 
         #endregion
@@ -436,6 +534,19 @@ namespace MyOwnGames.Tests
         #endregion
 
         #region Disposal Tests
+
+        [Fact]
+        public async Task Dispose_LeavesTheCallersRateLimitersAlone()
+        {
+            using var httpClient = new HttpClient(new MockSteamHttpHandler());
+            using var steamRateLimiter = new RateLimiterService(new RateLimiterOptions(), new JumpingClock());
+            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, steamRateLimiter);
+
+            service.Dispose();
+
+            await steamRateLimiter.WaitSteamAsync();
+            await _testRateLimiter.WaitAsync();
+        }
 
         [Fact]
         public async Task Dispose_WithDisposeHttpClientTrue_DisposesHttpClient()
@@ -477,7 +588,7 @@ namespace MyOwnGames.Tests
 
         public void Dispose()
         {
-            // Cleanup test resources if needed
+            _testRateLimiter.Dispose();
         }
     }
 
@@ -488,11 +599,16 @@ namespace MyOwnGames.Tests
         private readonly Dictionary<string, Func<Task<HttpResponseMessage>>> _responses = new();
         private HttpStatusCode? _errorCode;
         private bool _returnRateLimit;
-        private int _delayMilliseconds;
+        private bool _hang;
+        private readonly TaskCompletionSource _requestStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public MockSteamHttpHandler WithDelayedResponse(string steamId, int delayMs)
+        /// <summary>Completes when the first request has arrived.</summary>
+        public Task RequestStarted => _requestStarted.Task;
+
+        /// <summary>Makes every request wait until it is cancelled.</summary>
+        public MockSteamHttpHandler WithHangingResponse()
         {
-            _delayMilliseconds = delayMs;
+            _hang = true;
             return this;
         }
 
@@ -556,6 +672,15 @@ namespace MyOwnGames.Tests
             return this;
         }
 
+        public MockSteamHttpHandler WithAppDetailsStatus(int appId, HttpStatusCode statusCode) =>
+            WithAppDetailsAction(appId, () => Task.FromResult(new HttpResponseMessage(statusCode)));
+
+        public MockSteamHttpHandler WithAppDetailsAction(int appId, Func<Task<HttpResponseMessage>> respond)
+        {
+            _responses[$"appdetails_{appId}"] = respond;
+            return this;
+        }
+
         public MockSteamHttpHandler WithHttpError(HttpStatusCode errorCode)
         {
             _errorCode = errorCode;
@@ -570,10 +695,11 @@ namespace MyOwnGames.Tests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            // Apply delay if configured
-            if (_delayMilliseconds > 0)
+            _requestStarted.TrySetResult();
+
+            if (_hang)
             {
-                await Task.Delay(_delayMilliseconds, cancellationToken);
+                await Task.Delay(Timeout.Infinite, cancellationToken);
             }
 
             if (_returnRateLimit)

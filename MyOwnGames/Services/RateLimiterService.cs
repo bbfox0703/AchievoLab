@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.RateLimiting;
 using System.Threading.Tasks;
+using CommonUtilities;
 using Microsoft.Extensions.Configuration;
 
 namespace MyOwnGames.Services
@@ -94,8 +95,9 @@ namespace MyOwnGames.Services
         /// <summary>
         /// Timestamp of the last general API call.
         /// Used to calculate elapsed time and enforce minimum delays between calls.
+        /// Null before the first call.
         /// </summary>
-        private DateTime _lastCall = DateTime.MinValue;
+        private long? _lastCall;
 
         /// <summary>
         /// Token bucket rate limiter for Steam Web API calls.
@@ -125,8 +127,19 @@ namespace MyOwnGames.Services
         /// <summary>
         /// Timestamp of the last Steam API call.
         /// Used to calculate elapsed time and enforce minimum delays between calls.
+        /// Null before the first call.
         /// </summary>
-        private DateTime _steamLastCall = DateTime.MinValue;
+        private long? _steamLastCall;
+
+        /// <summary>
+        /// Clock and timer source for the delays between calls.
+        /// </summary>
+        private readonly TimeProvider _timeProvider;
+
+        /// <summary>
+        /// Longest accepted jitter setting. Far larger values overflow <see cref="Task.Delay(TimeSpan)"/>.
+        /// </summary>
+        private const double MaxJitterSeconds = 3600;
 
         /// <summary>
         /// Flag indicating whether this instance has been disposed.
@@ -138,6 +151,7 @@ namespace MyOwnGames.Services
         /// Enforces minimum 5-second delays and creates token bucket rate limiters.
         /// </summary>
         /// <param name="options">Configuration options controlling rate limits and jitter delays.</param>
+        /// <param name="timeProvider">Clock and timer source for the delays. Defaults to <see cref="TimeProvider.System"/>.</param>
         /// <remarks>
         /// This constructor:
         /// - Enforces minimum 5-second jitter delays for both general and Steam API calls
@@ -145,8 +159,10 @@ namespace MyOwnGames.Services
         /// - Creates two separate token bucket limiters (general and Steam)
         /// - Configures automatic token replenishment every minute
         /// </remarks>
-        public RateLimiterService(RateLimiterOptions options)
+        public RateLimiterService(RateLimiterOptions options, TimeProvider? timeProvider = null)
         {
+            _timeProvider = timeProvider ?? TimeProvider.System;
+
             options.JitterMinSeconds = Math.Max(5.0, options.JitterMinSeconds); // Enforce minimum 5 seconds
             if (options.JitterMaxSeconds < options.JitterMinSeconds)
             {
@@ -203,59 +219,75 @@ namespace MyOwnGames.Services
         ///   "SteamJitterMaxSeconds": 8.0
         /// }
         /// </code>
-        /// If configuration fails to load or parse, default values from <see cref="RateLimiterOptions"/> are used.
+        /// If configuration fails to load, or for each value that is invalid, the defaults from
+        /// <see cref="RateLimiterOptions"/> are used.
         /// </remarks>
         public static RateLimiterService FromAppSettings()
         {
-            RateLimiterOptions options = new();
             try
             {
                 var config = new ConfigurationBuilder()
                     .AddJsonFile("appsettings.json", optional: true)
                     .AddEnvironmentVariables()
                     .Build();
-                var section = config.GetSection("RateLimiter");
-
-                // appsettings.json is always invariant-formatted, so parse it that way. Under the
-                // current culture "5.5" reads as 55 wherever '.' is the group separator (de-DE,
-                // es-ES, it-IT, pt-BR, ...), which silently multiplies every Steam delay by ten.
-                if (TryParseInt(section[nameof(RateLimiterOptions.MaxCallsPerMinute)], out int maxCalls))
-                {
-                    options.MaxCallsPerMinute = maxCalls;
-                }
-
-                if (TryParseDouble(section[nameof(RateLimiterOptions.JitterMinSeconds)], out double jitterMin))
-                {
-                    options.JitterMinSeconds = jitterMin;
-                }
-
-                if (TryParseDouble(section[nameof(RateLimiterOptions.JitterMaxSeconds)], out double jitterMax))
-                {
-                    options.JitterMaxSeconds = jitterMax;
-                }
-
-                if (TryParseInt(section[nameof(RateLimiterOptions.SteamMaxCallsPerMinute)], out int steamMaxCalls))
-                {
-                    options.SteamMaxCallsPerMinute = steamMaxCalls;
-                }
-
-                if (TryParseDouble(section[nameof(RateLimiterOptions.SteamJitterMinSeconds)], out double steamJitterMin))
-                {
-                    options.SteamJitterMinSeconds = steamJitterMin;
-                }
-
-                if (TryParseDouble(section[nameof(RateLimiterOptions.SteamJitterMaxSeconds)], out double steamJitterMax))
-                {
-                    options.SteamJitterMaxSeconds = steamJitterMax;
-                }
+                return new RateLimiterService(ReadOptions(config.GetSection("RateLimiter")));
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore configuration errors and use defaults
+                AppLogger.LogWarning($"Could not read the rate limiter settings, using the defaults: {ex.Message}");
+                return new RateLimiterService(new RateLimiterOptions());
             }
-            return new RateLimiterService(options);
         }
 
+        /// <summary>
+        /// Reads the options from a configuration section, keeping the default for every value that
+        /// is missing or that the limiter could not work with.
+        /// </summary>
+        internal static RateLimiterOptions ReadOptions(IConfiguration section)
+        {
+            var defaults = new RateLimiterOptions();
+            return new RateLimiterOptions
+            {
+                MaxCallsPerMinute = ReadCalls(nameof(RateLimiterOptions.MaxCallsPerMinute), defaults.MaxCallsPerMinute),
+                JitterMinSeconds = ReadSeconds(nameof(RateLimiterOptions.JitterMinSeconds), defaults.JitterMinSeconds),
+                JitterMaxSeconds = ReadSeconds(nameof(RateLimiterOptions.JitterMaxSeconds), defaults.JitterMaxSeconds),
+                SteamMaxCallsPerMinute = ReadCalls(nameof(RateLimiterOptions.SteamMaxCallsPerMinute), defaults.SteamMaxCallsPerMinute),
+                SteamJitterMinSeconds = ReadSeconds(nameof(RateLimiterOptions.SteamJitterMinSeconds), defaults.SteamJitterMinSeconds),
+                SteamJitterMaxSeconds = ReadSeconds(nameof(RateLimiterOptions.SteamJitterMaxSeconds), defaults.SteamJitterMaxSeconds)
+            };
+
+            int ReadCalls(string name, int fallback)
+            {
+                // TokenBucketRateLimiter throws for zero and below, which would fail every run.
+                if (TryParseInt(section[name], out int value) && value > 0)
+                    return value;
+
+                LogIgnored(name, fallback);
+                return fallback;
+            }
+
+            double ReadSeconds(string name, double fallback)
+            {
+                // "NaN" and "Infinity" parse as well.
+                if (TryParseDouble(section[name], out double value) && double.IsFinite(value) && value <= MaxJitterSeconds)
+                    return value;
+
+                LogIgnored(name, fallback);
+                return fallback;
+            }
+
+            void LogIgnored(string name, object fallback)
+            {
+                if (section[name] is { } text)
+                {
+                    AppLogger.LogWarning($"Ignored RateLimiter setting {name} = \"{text}\"; using {fallback}");
+                }
+            }
+        }
+
+        // appsettings.json is always invariant-formatted, so parse it that way. Under the current
+        // culture "5.5" reads as 55 wherever '.' is the group separator (de-DE, es-ES, it-IT,
+        // pt-BR, ...), which silently multiplies every Steam delay by ten.
         private static bool TryParseInt(string? value, out int result) =>
             int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out result);
 
@@ -290,15 +322,16 @@ namespace MyOwnGames.Services
             await _semaphore.WaitAsync(cancellationToken);
             try
             {
-                var now = DateTime.UtcNow;
-                var elapsed = now - _lastCall;
-                var jitterSeconds = _minDelaySeconds + Random.Shared.NextDouble() * (_maxDelaySeconds - _minDelaySeconds);
-                var delay = TimeSpan.FromSeconds(jitterSeconds);
-                if (elapsed < delay)
+                if (_lastCall is { } lastCall)
                 {
-                    await Task.Delay(delay - elapsed, cancellationToken);
+                    var jitterSeconds = _minDelaySeconds + Random.Shared.NextDouble() * (_maxDelaySeconds - _minDelaySeconds);
+                    var delay = TimeSpan.FromSeconds(jitterSeconds) - _timeProvider.GetElapsedTime(lastCall);
+                    if (delay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(delay, _timeProvider, cancellationToken);
+                    }
                 }
-                _lastCall = DateTime.UtcNow;
+                _lastCall = _timeProvider.GetTimestamp();
             }
             finally
             {
@@ -337,15 +370,16 @@ namespace MyOwnGames.Services
             await _steamSemaphore.WaitAsync(cancellationToken);
             try
             {
-                var now = DateTime.UtcNow;
-                var elapsed = now - _steamLastCall;
-                var jitterSeconds = _steamMinDelaySeconds + Random.Shared.NextDouble() * (_steamMaxDelaySeconds - _steamMinDelaySeconds);
-                var delay = TimeSpan.FromSeconds(jitterSeconds);
-                if (elapsed < delay)
+                if (_steamLastCall is { } lastCall)
                 {
-                    await Task.Delay(delay - elapsed, cancellationToken);
+                    var jitterSeconds = _steamMinDelaySeconds + Random.Shared.NextDouble() * (_steamMaxDelaySeconds - _steamMinDelaySeconds);
+                    var delay = TimeSpan.FromSeconds(jitterSeconds) - _timeProvider.GetElapsedTime(lastCall);
+                    if (delay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(delay, _timeProvider, cancellationToken);
+                    }
                 }
-                _steamLastCall = DateTime.UtcNow;
+                _steamLastCall = _timeProvider.GetTimestamp();
             }
             finally
             {

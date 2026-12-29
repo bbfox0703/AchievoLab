@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
@@ -9,10 +8,15 @@ using MyOwnGames;
 using MyOwnGames.Services;
 using Xunit;
 
+// Every class that makes calls through SteamApiService belongs to this collection: its 429 block is
+// process-wide, so classes running side by side could trip or clear it for each other.
+[Collection("SteamApiRateLimitBlock")]
 public class SteamApiServiceRateLimiterTests
 {
     private const string ApiKey = "0123456789abcdef0123456789abcdef";
     private const string SteamId = "76561198000000000";
+
+    private readonly JumpingClock _clock = new();
 
     public SteamApiServiceRateLimiterTests()
     {
@@ -23,24 +27,21 @@ public class SteamApiServiceRateLimiterTests
     [Fact]
     public async Task GetOwnedGamesAsync_RespectsSteamThrottle()
     {
-        var rateLimiter = RateLimiterService.FromAppSettings();
-        var lastCallField = typeof(RateLimiterService).GetField("_steamLastCall", BindingFlags.NonPublic | BindingFlags.Instance);
-        lastCallField!.SetValue(rateLimiter, DateTime.UtcNow);
+        using var rateLimiter = new RateLimiterService(new RateLimiterOptions(), _clock);
+        await rateLimiter.WaitSteamAsync(); // establishes the last call time
 
         using var httpClient = new HttpClient(new FakeSteamHandler());
         var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter, rateLimiter);
 
-        var sw = Stopwatch.StartNew();
         await service.GetOwnedGamesAsync(SteamId, targetLanguage: "english");
-        sw.Stop();
 
-        Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(5));
+        Assert.InRange(Assert.Single(_clock.Waits), TimeSpan.FromSeconds(5.5), TimeSpan.FromSeconds(8));
     }
 
     [Fact]
     public async Task GetLocalizedGameNameAsync_RespectsSteamThrottle()
     {
-        var rateLimiter = RateLimiterService.FromAppSettings();
+        using var rateLimiter = new RateLimiterService(new RateLimiterOptions(), _clock);
         using var httpClient = new HttpClient(new FakeSteamHandler());
         var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter, rateLimiter);
 
@@ -49,13 +50,12 @@ public class SteamApiServiceRateLimiterTests
         // initial call to establish last call time
         var first = (Task<string>)method!.Invoke(service, new object[] { 10, "Test", "german", CancellationToken.None })!;
         await first;
+        Assert.Empty(_clock.Waits);
 
-        var sw = Stopwatch.StartNew();
         var second = (Task<string>)method.Invoke(service, new object[] { 10, "Test", "german", CancellationToken.None })!;
         await second;
-        sw.Stop();
 
-        Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(5));
+        Assert.InRange(Assert.Single(_clock.Waits), TimeSpan.FromSeconds(5.5), TimeSpan.FromSeconds(8));
     }
 
     private class FakeSteamHandler : HttpMessageHandler

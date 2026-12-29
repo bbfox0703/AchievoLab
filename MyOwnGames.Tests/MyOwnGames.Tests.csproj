@@ -13,6 +13,10 @@
     <Compile Include="../MyOwnGames/SteamApiService.cs" Link="SteamApiService.cs" />
     <Compile Include="../MyOwnGames/Services/RateLimiterService.cs" Link="RateLimiterService.cs" />
     <Compile Include="../MyOwnGames/SteamApiJsonContext.cs" Link="SteamApiJsonContext.cs" />
+    <Compile Include="../MyOwnGames/Models/MultiLanguageGameData.cs" Link="MultiLanguageGameData.cs" />
+    <Compile Include="../MyOwnGames/Services/GameDataService.cs" Link="GameDataService.cs" />
+    <Compile Include="../MyOwnGames/Services/GameListScanner.cs" Link="GameListScanner.cs" />
+    <Compile Include="../MyOwnGames/GameEntry.cs" Link="GameEntry.cs" />
   </ItemGroup>
   <ItemGroup>
     <!-- Renamed so RateLimiterService.FromAppSettings does not pick it up during tests. -->
