@@ -32,9 +32,6 @@ namespace MyOwnGames.Tests
             // The limiter enforces at least 5 seconds between calls, so skip over them
             _testRateLimiter = new RateLimiterService(new RateLimiterOptions
             {
-                MaxCallsPerMinute = 100,
-                JitterMinSeconds = 0,
-                JitterMaxSeconds = 0,
                 SteamMaxCallsPerMinute = 100,
                 SteamJitterMinSeconds = 0,
                 SteamJitterMaxSeconds = 0
@@ -47,7 +44,7 @@ namespace MyOwnGames.Tests
         public void Constructor_ValidApiKey_Success()
         {
             using var httpClient = new HttpClient();
-            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             Assert.NotNull(service);
         }
@@ -65,7 +62,7 @@ namespace MyOwnGames.Tests
             using var httpClient = new HttpClient();
 
             var ex = Assert.Throws<ArgumentException>(() =>
-                new SteamApiService(apiKey!, httpClient, false, _testRateLimiter, _testRateLimiter));
+                new SteamApiService(apiKey!, httpClient, false, _testRateLimiter));
 
             Assert.Contains("Invalid Steam API Key", ex.Message);
         }
@@ -74,14 +71,14 @@ namespace MyOwnGames.Tests
         public void Constructor_NullHttpClient_ThrowsArgumentNullException()
         {
             Assert.Throws<ArgumentNullException>(() =>
-                new SteamApiService(ValidApiKey, null!, false, _testRateLimiter, _testRateLimiter));
+                new SteamApiService(ValidApiKey, null!, false, _testRateLimiter));
         }
 
         [Fact]
         public void Constructor_DefaultRateLimiter_UsesAppSettings()
         {
             using var httpClient = new HttpClient();
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, null, null);
+            using var service = new SteamApiService(ValidApiKey, httpClient);
 
             // Should not throw - verifies that FromAppSettings() works
             Assert.NotNull(service);
@@ -102,7 +99,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var count = await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english");
 
@@ -119,7 +116,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var retrievedGames = new List<SteamGame>();
             await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english",
@@ -146,7 +143,7 @@ namespace MyOwnGames.Tests
                 .WithAppDetailsResponse(10, "german", "Gegenschlag"); // Localized name
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var retrievedGames = new List<SteamGame>();
             await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "german",
@@ -172,7 +169,7 @@ namespace MyOwnGames.Tests
                 .WithAppDetailsNotFound(10); // Localization fails
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var retrievedGames = new List<SteamGame>();
             await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "german",
@@ -232,7 +229,7 @@ namespace MyOwnGames.Tests
         {
             handler.WithOwnedGamesResponse(ValidSteamId, new[] { new OwnedGame { appid = 10, name = "Game" } });
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter,
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter,
                 new StoreApiThrottle(TimeSpan.Zero, new JumpingClock()));
 
             var games = new List<SteamGame>();
@@ -251,7 +248,7 @@ namespace MyOwnGames.Tests
                 .WithOwnedGamesResponse(ValidSteamId, Array.Empty<OwnedGame>());
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var count = await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english");
 
@@ -265,7 +262,7 @@ namespace MyOwnGames.Tests
                 .WithOwnedGamesResponse(ValidSteamId, null); // null games array
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var count = await service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english");
 
@@ -285,7 +282,7 @@ namespace MyOwnGames.Tests
         public async Task GetOwnedGamesAsync_InvalidSteamId_ThrowsArgumentException(string steamId)
         {
             using var httpClient = new HttpClient(new MockSteamHttpHandler());
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
                 service.GetOwnedGamesAsync(steamId, targetLanguage: "english"));
@@ -297,7 +294,7 @@ namespace MyOwnGames.Tests
         public async Task GetOwnedGamesAsync_NullSteamId_ThrowsException()
         {
             using var httpClient = new HttpClient(new MockSteamHttpHandler());
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             // Null steamId passes validation (because null?.Match fails), but results in HTTP error
             await Assert.ThrowsAsync<Exception>(() =>
@@ -319,7 +316,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var progress = new ProgressRecorder();
 
@@ -357,7 +354,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var existingAppIds = new HashSet<int> { 10, 30 }; // Skip games 10 and 30
             var retrievedGames = new List<SteamGame>();
@@ -385,7 +382,7 @@ namespace MyOwnGames.Tests
             // Note: NOT adding AppDetailsResponse - if cache works, it won't be called
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var existingLocalizedNames = new Dictionary<int, string>
             {
@@ -420,7 +417,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var cts = new CancellationTokenSource();
             var task = service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english", cancellationToken: cts.Token);
@@ -450,7 +447,7 @@ namespace MyOwnGames.Tests
                 });
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var retrieved = 0;
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetOwnedGamesAsync(ValidSteamId, "german",
@@ -471,7 +468,7 @@ namespace MyOwnGames.Tests
             {
                 Timeout = TimeSpan.FromMilliseconds(1)
             };
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
 
@@ -489,7 +486,7 @@ namespace MyOwnGames.Tests
                 .WithRateLimitResponse(); // Return 429
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             // First call triggers 429 - HttpRequestException is wrapped in Exception
             var ex1 = await Assert.ThrowsAsync<Exception>(() =>
@@ -518,7 +515,7 @@ namespace MyOwnGames.Tests
             var storeThrottle = new StoreApiThrottle(TimeSpan.Zero, new JumpingClock());
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter, storeThrottle);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, storeThrottle);
 
             var retrieved = new List<SteamGame>();
             var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId, "german",
@@ -538,7 +535,7 @@ namespace MyOwnGames.Tests
         {
             var storeThrottle = new StoreApiThrottle(TimeSpan.Zero, new JumpingClock());
             using var httpClient = new HttpClient(new MockSteamHttpHandler().WithRateLimitResponse());
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter, storeThrottle);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, storeThrottle);
 
             await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
 
@@ -549,7 +546,7 @@ namespace MyOwnGames.Tests
         public async Task GetOwnedGamesAsync_429_KeepsItsStatusCode()
         {
             using var httpClient = new HttpClient(new MockSteamHttpHandler().WithRateLimitResponse());
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var ex = await Assert.ThrowsAsync<Exception>(() => service.GetOwnedGamesAsync(ValidSteamId));
 
@@ -567,7 +564,7 @@ namespace MyOwnGames.Tests
                 .WithHttpError(HttpStatusCode.InternalServerError);
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             var ex = await Assert.ThrowsAsync<Exception>(() =>
                 service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english"));
@@ -582,7 +579,7 @@ namespace MyOwnGames.Tests
                 .WithHttpError(HttpStatusCode.Unauthorized);
 
             using var httpClient = new HttpClient(handler);
-            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            using var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             await Assert.ThrowsAsync<Exception>(() =>
                 service.GetOwnedGamesAsync(ValidSteamId, targetLanguage: "english"));
@@ -593,23 +590,21 @@ namespace MyOwnGames.Tests
         #region Disposal Tests
 
         [Fact]
-        public async Task Dispose_LeavesTheCallersRateLimitersAlone()
+        public async Task Dispose_LeavesTheCallersRateLimiterAlone()
         {
             using var httpClient = new HttpClient(new MockSteamHttpHandler());
-            using var steamRateLimiter = new RateLimiterService(new RateLimiterOptions(), new JumpingClock());
-            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, steamRateLimiter);
+            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             service.Dispose();
 
-            await steamRateLimiter.WaitSteamAsync();
-            await _testRateLimiter.WaitAsync();
+            await _testRateLimiter.WaitSteamAsync();
         }
 
         [Fact]
         public async Task Dispose_WithDisposeHttpClientTrue_DisposesHttpClient()
         {
             var httpClient = new HttpClient(new MockSteamHttpHandler());
-            var service = new SteamApiService(ValidApiKey, httpClient, disposeHttpClient: true, _testRateLimiter, _testRateLimiter);
+            var service = new SteamApiService(ValidApiKey, httpClient, disposeHttpClient: true, _testRateLimiter);
 
             service.Dispose();
 
@@ -621,7 +616,7 @@ namespace MyOwnGames.Tests
         public void Dispose_WithDisposeHttpClientFalse_DoesNotDisposeHttpClient()
         {
             var httpClient = new HttpClient(new MockSteamHttpHandler());
-            var service = new SteamApiService(ValidApiKey, httpClient, disposeHttpClient: false, _testRateLimiter, _testRateLimiter);
+            var service = new SteamApiService(ValidApiKey, httpClient, disposeHttpClient: false, _testRateLimiter);
 
             service.Dispose();
 
@@ -634,7 +629,7 @@ namespace MyOwnGames.Tests
         public void Dispose_CalledMultipleTimes_DoesNotThrow()
         {
             using var httpClient = new HttpClient(new MockSteamHttpHandler());
-            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter, _testRateLimiter);
+            var service = new SteamApiService(ValidApiKey, httpClient, false, _testRateLimiter);
 
             service.Dispose();
             service.Dispose(); // Should not throw

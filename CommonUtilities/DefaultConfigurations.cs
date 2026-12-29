@@ -13,24 +13,15 @@ namespace CommonUtilities
         public const string MyOwnGames = @"{
   // Steam Web API Rate Limiting Configuration
   // Controls how frequently the application can call Steam APIs to prevent rate limiting (HTTP 429)
-  // Minimum jitter values below 5.0 are raised to 5.0, and a maximum below its minimum is raised to match it
+  // A minimum delay below 5.0 is raised to 5.0, and a maximum below its minimum is raised to match it
   ""RateLimiter"": {
-    // Maximum number of general API calls allowed per minute (default: 30)
-    ""MaxCallsPerMinute"": 30,
-
-    // Minimum random delay added between requests in seconds to avoid patterns (default: 1.5)
-    ""JitterMinSeconds"": 1.5,
-
-    // Maximum random delay added between requests in seconds (default: 3.0)
-    ""JitterMaxSeconds"": 3.0,
-
-    // Maximum number of Steam-specific API calls per minute - more conservative (default: 12)
+    // Maximum number of Steam API calls per minute (default: 12)
     ""SteamMaxCallsPerMinute"": 12,
 
-    // Minimum jitter for Steam API calls in seconds (default: 5.5)
+    // Minimum random delay between two calls in seconds (default: 5.5)
     ""SteamJitterMinSeconds"": 5.5,
 
-    // Maximum jitter for Steam API calls in seconds (default: 8.0)
+    // Maximum random delay between two calls in seconds (default: 8.0)
     ""SteamJitterMaxSeconds"": 8.0
   }
 }

@@ -86,7 +86,7 @@ To get localized game title data:
 - `SteamMaxCallsPerMinute`: Maximum number of requests per minute.
 - `SteamJitterMinSeconds` / `SteamJitterMaxSeconds`: Random delay between two requests. A minimum below 5.0 is raised to 5.0.
 
-Unusable values fall back to the defaults. The other settings in the file currently have no effect. AnSAM and RunGame have no such file.
+Unusable values fall back to the defaults. Older files may also contain `MaxCallsPerMinute`, `JitterMinSeconds` and `JitterMaxSeconds`; these never had an effect and can be deleted. AnSAM and RunGame have no such file.
 
 ## Backup and Migration
 

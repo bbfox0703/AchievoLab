@@ -23,9 +23,7 @@ git diff f3336cf..HEAD --stat
 |---|---|---|---|
 | [V-1](#v-1-實機操作確認) | 實機操作確認 | 驗證 | 高 |
 | [V-2](#v-2-auto-mouse-是否真的防止閒置) | Auto Mouse 是否真的防止閒置 | 驗證 | 中 |
-| [T-1](#t-1-ratelimiter-有三個設定沒有作用) | `RateLimiter` 有三個設定沒有作用 | 清理 | 中 |
 | [T-2](#t-2-封面下載的實際並發上限是-4) | 封面下載的實際並發上限是 4 | 效能 | 低 |
-| [T-3](#t-3-winui-時期的封裝檔) | WinUI 時期的封裝檔 | 清理 | 低 |
 | [T-4](#t-4-launch-game-的-uri--exe-分支沒有資料來源) | Launch Game 的 URI / exe 分支沒有資料來源 | 功能 | 低 |
 | [T-5](#t-5-readme-截圖過時) | README 截圖過時 | 文件 | 低 |
 | [T-6](#t-6-升級到-net-11) | 升級到 .NET 11 | 升級 | 低 |
@@ -49,17 +47,9 @@ git diff f3336cf..HEAD --stat
 
 ## 待辦
 
-### T-1 RateLimiter 有三個設定沒有作用
-
-`MyOwnGames/appsettings.json` 的 `MaxCallsPerMinute`、`JitterMinSeconds`、`JitterMaxSeconds` 會被讀取，但 `SteamApiService` 只呼叫 `WaitSteamAsync`，所以只有 `Steam*` 三個設定有效。可以移除 `RateLimiterService.WaitAsync` 與這三個設定。
-
 ### T-2 封面下載的實際並發上限是 4
 
 `SharedImageService` 允許 10 個同時下載，但它建立的 `GameImageCache` 沿用預設 `maxConcurrency: 4`，所以三個 CDN 加起來最多 4 個。舊 TODO 建議把 10 調高，那不會有任何效果；要調的是後者。調整前先量測首次載入時間與 429/403 的比例。
-
-### T-3 WinUI 時期的封裝檔
-
-`AnSAM/Package.appxmanifest`、`MyOwnGames/Package.appxmanifest` 與兩個專案 `Properties/launchSettings.json` 裡的 `MsixPackage` profile，都是 MSIX 封裝用的，目前的 csproj 不使用。確定不再出 MSIX 就可以刪除。
 
 ### T-4 Launch Game 的 URI / exe 分支沒有資料來源
 
