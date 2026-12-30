@@ -87,9 +87,8 @@ public class RateLimiterConfigTests
     [InlineData("\"many\"")]
     public void UnusableCallLimits_KeepTheirDefaults(string value)
     {
-        var options = Read($"\"MaxCallsPerMinute\": {value}, \"SteamMaxCallsPerMinute\": {value}, \"SteamJitterMinSeconds\": 7");
+        var options = Read($"\"SteamMaxCallsPerMinute\": {value}, \"SteamJitterMinSeconds\": 7");
 
-        Assert.Equal(30, options.MaxCallsPerMinute);
         Assert.Equal(12, options.SteamMaxCallsPerMinute);
         Assert.Equal(7, options.SteamJitterMinSeconds);
         using var limiter = new RateLimiterService(options); // throws for limits below 1
@@ -101,10 +100,8 @@ public class RateLimiterConfigTests
     [InlineData("1e300")]
     public void UnusableDelays_KeepTheirDefaults(string value)
     {
-        var options = Read($"\"JitterMinSeconds\": {value}, \"JitterMaxSeconds\": {value}, \"SteamJitterMinSeconds\": {value}, \"SteamJitterMaxSeconds\": {value}");
+        var options = Read($"\"SteamJitterMinSeconds\": {value}, \"SteamJitterMaxSeconds\": {value}");
 
-        Assert.Equal(1.5, options.JitterMinSeconds);
-        Assert.Equal(3, options.JitterMaxSeconds);
         Assert.Equal(5.5, options.SteamJitterMinSeconds);
         Assert.Equal(8, options.SteamJitterMaxSeconds);
     }

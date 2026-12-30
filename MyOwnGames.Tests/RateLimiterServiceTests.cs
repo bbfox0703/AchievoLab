@@ -12,19 +12,19 @@ namespace MyOwnGames.Tests
         private readonly JumpingClock _clock = new();
 
         [Fact]
-        public async Task WaitAsync_MultipleConcurrentCalls_EnforcesMinimumInterval()
+        public async Task WaitSteamAsync_MultipleConcurrentCalls_EnforcesMinimumInterval()
         {
             var options = new RateLimiterOptions
             {
-                MaxCallsPerMinute = 100,
-                JitterMinSeconds = 1.5,
-                JitterMaxSeconds = 1.5
+                SteamMaxCallsPerMinute = 100,
+                SteamJitterMinSeconds = 1.5,
+                SteamJitterMaxSeconds = 1.5
             };
             using var rateLimiter = new RateLimiterService(options, _clock);
 
             var tasks = Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
             {
-                await rateLimiter.WaitAsync();
+                await rateLimiter.WaitSteamAsync();
                 return _clock.Now;
             })).ToArray();
 
@@ -38,31 +38,10 @@ namespace MyOwnGames.Tests
         }
 
         [Fact]
-        public async Task WaitAsync_UsesConfiguredJitterRange()
-        {
-            var options = new RateLimiterOptions
-            {
-                MaxCallsPerMinute = 100,
-                JitterMinSeconds = 5,
-                JitterMaxSeconds = 6
-            };
-            using var rateLimiter = new RateLimiterService(options, _clock);
-
-            await rateLimiter.WaitAsync();
-            Assert.Empty(_clock.Waits);
-            await rateLimiter.WaitAsync();
-
-            Assert.InRange(Assert.Single(_clock.Waits), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(6));
-        }
-
-        [Fact]
         public async Task WaitSteamAsync_UsesSteamJitterRange()
         {
             var options = new RateLimiterOptions
             {
-                MaxCallsPerMinute = 100,
-                JitterMinSeconds = 5,
-                JitterMaxSeconds = 6,
                 SteamMaxCallsPerMinute = 100,
                 SteamJitterMinSeconds = 6.5,
                 SteamJitterMaxSeconds = 8

@@ -21,9 +21,8 @@ namespace MyOwnGames
     /// 2. Steam Store API (appdetails) - Public endpoint, returns localized game names and details
     ///
     /// Rate limiting strategy:
-    /// - Uses separate rate limiters for general and Steam-specific calls
-    /// - Default: 30 general calls/minute, 12 Steam calls/minute
-    /// - Randomized jitter delays (5.5-8 seconds for Steam)
+    /// - One rate limiter for both APIs, by default 12 calls/minute
+    /// - Randomized jitter delays (5.5-8 seconds)
     /// - Automatic 30-minute block on HTTP 429 response
     ///
     /// Thread-safe and supports cancellation for all async operations.
@@ -43,16 +42,10 @@ namespace MyOwnGames
         private readonly string _apiKey;
 
         /// <summary>
-        /// Rate limiter for general HTTP requests.
-        /// Default: 30 calls/minute with 1.5-3 second jitter.
+        /// Rate limiter for all Steam API calls.
+        /// Default: 12 calls/minute with 5.5-8 second jitter.
         /// </summary>
         private readonly RateLimiterService _rateLimiter;
-
-        /// <summary>
-        /// Rate limiter specifically for Steam Web API calls.
-        /// More restrictive: 12 calls/minute with 5.5-8 second jitter.
-        /// </summary>
-        private readonly RateLimiterService _steamRateLimiter;
 
         /// <summary>
         /// Flag indicating whether this instance should dispose the HttpClient on disposal.
@@ -61,7 +54,7 @@ namespace MyOwnGames
         private readonly bool _disposeHttpClient;
 
         /// <summary>
-        /// Flag indicating whether this instance owns the general rate limiter and should dispose it.
+        /// Flag indicating whether this instance owns the rate limiter and should dispose it.
         /// True if it was created internally via <see cref="RateLimiterService.FromAppSettings"/>.
         /// </summary>
         private readonly bool _ownsRateLimiter;
@@ -118,7 +111,7 @@ namespace MyOwnGames
         /// - Rate limiter settings from appsettings.json (or defaults if not configured)
         /// </remarks>
         public SteamApiService(string apiKey)
-            : this(apiKey, HttpClientProvider.Shared, false, null, null)
+            : this(apiKey, HttpClientProvider.Shared)
         {
         }
 
@@ -128,8 +121,7 @@ namespace MyOwnGames
         /// <param name="apiKey">Steam Web API key (must be 32 hexadecimal characters).</param>
         /// <param name="httpClient">HTTP client to use for requests.</param>
         /// <param name="disposeHttpClient">Whether to dispose the HttpClient when this instance is disposed.</param>
-        /// <param name="rateLimiter">Rate limiter for general API calls (null to create from appsettings.json).</param>
-        /// <param name="steamRateLimiter">Rate limiter for Steam API calls (null to use same as rateLimiter).</param>
+        /// <param name="rateLimiter">Rate limiter for Steam API calls (null to create from appsettings.json).</param>
         /// <param name="storeApiThrottle">Records refusals by the Store (null to use <see cref="StoreApiThrottle.Shared"/>).</param>
         /// <exception cref="ArgumentNullException">Thrown if httpClient is null.</exception>
         /// <exception cref="ArgumentException">Thrown if API key is invalid.</exception>
@@ -138,9 +130,9 @@ namespace MyOwnGames
         /// - 30-second timeout
         /// - Chrome-like User-Agent header (if not already set)
         ///
-        /// Rate limiters passed in stay the caller's to dispose.
+        /// A rate limiter passed in stays the caller's to dispose.
         /// </remarks>
-        public SteamApiService(string apiKey, HttpClient httpClient, bool disposeHttpClient = false, RateLimiterService? rateLimiter = null, RateLimiterService? steamRateLimiter = null, StoreApiThrottle? storeApiThrottle = null)
+        public SteamApiService(string apiKey, HttpClient httpClient, bool disposeHttpClient = false, RateLimiterService? rateLimiter = null, StoreApiThrottle? storeApiThrottle = null)
         {
             ValidateCredentials(apiKey);
             _apiKey = apiKey;
@@ -148,7 +140,6 @@ namespace MyOwnGames
             _disposeHttpClient = disposeHttpClient;
             _ownsRateLimiter = rateLimiter == null;
             _rateLimiter = rateLimiter ?? RateLimiterService.FromAppSettings();
-            _steamRateLimiter = steamRateLimiter ?? _rateLimiter;
             _storeApiThrottle = storeApiThrottle ?? StoreApiThrottle.Shared;
 
             if (_disposeHttpClient)
@@ -225,7 +216,7 @@ namespace MyOwnGames
 
                 // Pass the token: the Steam jitter delay is several seconds, so without it Stop
                 // does not take effect until the current wait has run to completion.
-                await _steamRateLimiter.WaitSteamAsync(cancellationToken);
+                await _rateLimiter.WaitSteamAsync(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var ownedGamesUrl = $"https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?steamid={steamId64}&format=json&include_appinfo=true";
@@ -347,7 +338,7 @@ namespace MyOwnGames
                 cancellationToken.ThrowIfCancellationRequested();
                 
                 // More aggressive rate limiting for Steam Store API
-                await _steamRateLimiter.WaitSteamAsync(cancellationToken);
+                await _rateLimiter.WaitSteamAsync(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 
                 var url = $"https://store.steampowered.com/api/appdetails?appids={appId}&l={targetLanguage}";

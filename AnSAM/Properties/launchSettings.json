@@ -1,9 +1,6 @@
 {
   "profiles": {
-    "AnSAM (Package)": {
-      "commandName": "MsixPackage"
-    },
-    "AnSAM (Unpackaged)": {
+    "AnSAM": {
       "commandName": "Project"
     }
   }

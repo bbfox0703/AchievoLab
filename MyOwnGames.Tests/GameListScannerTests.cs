@@ -46,7 +46,7 @@ namespace MyOwnGames.Tests
             Action<SteamGame>? onGame = null, CancellationToken cancellationToken = default)
         {
             using var httpClient = new HttpClient(_steam);
-            using var steam = new SteamApiService(ApiKey, httpClient, false, _limiter, _limiter,
+            using var steam = new SteamApiService(ApiKey, httpClient, false, _limiter,
                 new StoreApiThrottle(TimeSpan.Zero, new JumpingClock()));
 
             var scanner = new GameListScanner(_data, steam)

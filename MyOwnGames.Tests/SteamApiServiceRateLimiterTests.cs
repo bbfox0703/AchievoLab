@@ -31,7 +31,7 @@ public class SteamApiServiceRateLimiterTests
         await rateLimiter.WaitSteamAsync(); // establishes the last call time
 
         using var httpClient = new HttpClient(new FakeSteamHandler());
-        var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter, rateLimiter);
+        var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter);
 
         await service.GetOwnedGamesAsync(SteamId, targetLanguage: "english");
 
@@ -43,7 +43,7 @@ public class SteamApiServiceRateLimiterTests
     {
         using var rateLimiter = new RateLimiterService(new RateLimiterOptions(), _clock);
         using var httpClient = new HttpClient(new FakeSteamHandler());
-        var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter, rateLimiter);
+        var service = new SteamApiService(ApiKey, httpClient, false, rateLimiter);
 
         var method = typeof(SteamApiService).GetMethod("GetLocalizedGameNameAsync", BindingFlags.NonPublic | BindingFlags.Instance);
 
